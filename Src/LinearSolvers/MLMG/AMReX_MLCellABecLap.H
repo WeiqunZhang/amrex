@@ -115,6 +115,8 @@ public:
     virtual RT getBScalar () const = 0;
     //! Cell-centered `a` coefficient MultiFab for AMR level \p amrlev and MG level \p mglev.
     virtual MF const* getACoeffs (int amrlev, int mglev) const = 0;
+    //! False if getACoeffs() lacks the metric factors (RZ, spherical).
+    [[nodiscard]] virtual bool aCoeffsHaveMetricTerm () const { return true; }
     //! Face-centered `b` coefficients for AMR level \p amrlev and MG level \p mglev.
     virtual Array<MF const*,AMREX_SPACEDIM> getBCoeffs (int amrlev, int mglev) const = 0;
 
@@ -138,6 +140,10 @@ public:
     //! Unit `b` coefficients with the metric factors (RZ, spherical) for the
     //! matrix assembly of operators without `b` coefficients.
     [[nodiscard]] Array<MF,AMREX_SPACEDIM> makeDefaultBCoeffs (int mglev) const;
+
+    //! `a` coefficients with the metric factors (RZ, spherical) for the matrix
+    //! assembly. \p tmp holds the data if the stored `a` lacks the factors.
+    [[nodiscard]] MF const* getACoeffsWithMetric (int mglev, MF& tmp) const;
 
 #if defined(AMREX_USE_HYPRE) && (AMREX_SPACEDIM > 1)
     //! Instantiate a Hypre backend using the current coefficient data and interface \p hypre_interface.
@@ -782,6 +788,24 @@ MLCellABecLapT<MF>::makeDefaultBCoeffs (int mglev) const
 }
 
 template <typename MF>
+MF const*
+MLCellABecLapT<MF>::getACoeffsWithMetric (int mglev, MF& tmp) const
+{
+    const int amrlev = 0;
+    MF const* ac = getACoeffs(amrlev, mglev);
+    if (ac && this->m_has_metric_term && !aCoeffsHaveMetricTerm()) {
+        const int ncomp = ac->nComp();
+        tmp.define(ac->boxArray(), ac->DistributionMap(), ncomp, 0,
+                   MFInfo().SetArena(The_Async_Arena()),
+                   *(this->m_factory[amrlev][mglev]));
+        tmp.LocalCopy(*ac, 0, 0, ncomp, IntVect(0));
+        this->applyMetricTerm(amrlev, mglev, tmp);
+        ac = &tmp;
+    }
+    return ac;
+}
+
+template <typename MF>
 std::unique_ptr<MLAlgMG>
 MLCellABecLapT<MF>::makeAlgMG (int mglev) const
 {
@@ -807,7 +831,8 @@ MLCellABecLapT<MF>::makeAlgMG (int mglev) const
             }
         }
 
-        auto ac = getACoeffs(amrlev, mglev);
+        MF acoef;
+        auto ac = getACoeffsWithMetric(mglev, acoef);
         auto bc = getBCoeffs(amrlev, mglev);
         Array<MF,AMREX_SPACEDIM> beta;
         if (bc[0] == nullptr) {
@@ -844,7 +869,8 @@ MLCellABecLapT<MF>::makeHypre (Hypre::Interface hypre_interface) const
 
         hypre_solver->setScalars(getAScalar(), getBScalar());
 
-        auto ac = getACoeffs(0, mglev);
+        MF acoef;
+        auto ac = getACoeffsWithMetric(mglev, acoef);
         if (ac)
         {
             hypre_solver->setACoeffs(*ac);
@@ -893,7 +919,8 @@ MLCellABecLapT<MF>::makePETSc () const
         petsc_solver->setScalars(getAScalar(), getBScalar());
 
         const int mglev = this->NMGLevels(0)-1;
-        auto ac = getACoeffs(0, mglev);
+        MF acoef;
+        auto ac = getACoeffsWithMetric(mglev, acoef);
         if (ac)
         {
             petsc_solver->setACoeffs(*ac);

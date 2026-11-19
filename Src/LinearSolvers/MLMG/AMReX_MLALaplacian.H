@@ -135,6 +135,8 @@ public:
     //! Access the stored `a` coefficient MultiFab for (\p amrlev,\p mglev).
     [[nodiscard]] MF const* getACoeffs (int amrlev, int mglev) const final
         { return &(m_a_coeffs[amrlev][mglev]); }
+    //! The stored `a` has no metric factors; the kernels apply them.
+    [[nodiscard]] bool aCoeffsHaveMetricTerm () const final { return false; }
     //! ALaplacian has no `b` coefficients; this returns null pointers.
     [[nodiscard]] Array<MF const*,AMREX_SPACEDIM> getBCoeffs (int /*amrlev*/, int /*mglev*/) const final
         { return {{ AMREX_D_DECL(nullptr,nullptr,nullptr)}}; }
