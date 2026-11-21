@@ -170,7 +170,8 @@ public:
 
     //! True if coefficients need to be averaged down before the next apply().
     [[nodiscard]] bool needsUpdate () const override {
-        return (m_needs_update || MLCellABecLapT<MF>::needsUpdate());
+        return (m_needs_update || m_acoef_changed || m_scalars_changed ||
+                MLCellABecLapT<MF>::needsUpdate());
     }
     //! Average coefficients and enforce boundary-provided adjustments when needed.
     void update () override;
@@ -239,13 +240,16 @@ public:
     //! Copy an NSolve solution from \p src to \p dst.
     void copyNSolveSolution (MF& dst, MF const& src) const final;
 
-    //! Average coefficients down within AMR level \p amrlev (fine-to-coarse multigrid) updating \p a and \p b.
+    //! Average coefficients down within AMR level \p amrlev (fine-to-coarse multigrid) updating \p a and,
+    //! if \p average_b is true, \p b.
     void averageDownCoeffsSameAmrLevel (int amrlev, Vector<MF>& a,
-                                        Vector<Array<MF,AMREX_SPACEDIM> >& b);
-    //! Average `a` and `b` coefficients down across all AMR and MG levels.
-    void averageDownCoeffs ();
-    //! Average coefficients from fine AMR level \p flev to coarse AMR level \p flev-1.
-    void averageDownCoeffsToCoarseAmrLevel (int flev);
+                                        Vector<Array<MF,AMREX_SPACEDIM> >& b,
+                                        bool average_b = true);
+    //! Average `a` and, if \p average_b is true, `b` coefficients down across all AMR and MG levels.
+    void averageDownCoeffs (bool average_b = true);
+    //! Average coefficients (`b` only if \p average_b is true) from fine AMR level \p flev to coarse
+    //! AMR level \p flev-1.
+    void averageDownCoeffsToCoarseAmrLevel (int flev, bool average_b = true);
 
     //! Apply metric factors to the stored coefficients when solving in mapped space.
     void applyMetricTermsCoeffs ();
@@ -290,7 +294,11 @@ protected:
 
 private:
 
+    // m_needs_update: b changed.  Changing only a or only the scalars does
+    // not re-average b.
     bool m_needs_update = true;
+    bool m_acoef_changed = false;
+    bool m_scalars_changed = false;
 
     int m_ncomp = 1;
 
@@ -380,6 +388,7 @@ template <typename MF>
 void
 MLABecLaplacianT<MF>::define_ab_coeffs ()
 {
+    m_needs_update = true; // new, unset coefficients
     m_a_coeffs.resize(this->m_num_amr_levels);
     m_b_coeffs.resize(this->m_num_amr_levels);
     m_a_metric_applied.assign(this->m_num_amr_levels, 0);
@@ -411,6 +420,8 @@ requires (std::is_convertible_v<T1, typename MF::value_type> && std::is_converti
 void
 MLABecLaplacianT<MF>::setScalars (T1 a, T2 b) noexcept
 {
+    // The averages of a depend on whether a_scalar is 0.
+    if (RT(a) == RT(0.0) || m_a_scalar == RT(0.0)) { m_acoef_changed = true; }
     m_a_scalar = RT(a);
     m_b_scalar = RT(b);
     if (m_a_scalar == RT(0.0)) {
@@ -419,7 +430,7 @@ MLABecLaplacianT<MF>::setScalars (T1 a, T2 b) noexcept
         }
         m_acoef_set = true;
     }
-    m_needs_update = true;
+    m_scalars_changed = true;
     m_scalars_set = true;
     // The single precision copy gets the scalars, scaled, in setSPScale.
 }
@@ -435,7 +446,7 @@ MLABecLaplacianT<MF>::setACoeffs (int amrlev, const AMF& alpha)
                               "MLABecLaplacian::setACoeffs: alpha is supposed to be single component.");
     m_a_coeffs[amrlev][0].LocalCopy(alpha, 0, 0, 1, IntVect(0));
     m_a_metric_applied[amrlev] = 0;
-    m_needs_update = true;
+    m_acoef_changed = true;
     m_acoef_set = true;
     this->template spForward<MLABecLaplacianT>([&] (auto* sp) { sp->setACoeffs(amrlev, alpha); });
 }
@@ -449,7 +460,7 @@ MLABecLaplacianT<MF>::setACoeffs (int amrlev, T alpha)
     [[maybe_unused]] Gpu::DeferredSyncRegion deferred_sync{};
     m_a_coeffs[amrlev][0].setVal(RT(alpha));
     m_a_metric_applied[amrlev] = 0;
-    m_needs_update = true;
+    m_acoef_changed = true;
     m_acoef_set = true;
     this->template spForward<MLABecLaplacianT>([&] (auto* sp) { sp->setACoeffs(amrlev, alpha); });
 }
@@ -532,13 +543,18 @@ MLABecLaplacianT<MF>::update ()
 
     applyRobinBCTermsCoeffs();
 
-    averageDownCoeffs();
+    // Nothing to average if only the scalars have changed.
+    if (m_needs_update || m_acoef_changed) {
+        averageDownCoeffs(m_needs_update);
+    }
 
-    update_singular_flags();
+    update_singular_flags(); // always: derived classes may change the flags
 
     setSPScale(a_scalar);
 
     m_needs_update = false;
+    m_acoef_changed = false;
+    m_scalars_changed = false;
 }
 
 template <typename MF>
@@ -564,6 +580,8 @@ MLABecLaplacianT<MF>::prepareForSolve ()
     setSPScale(a_scalar);
 
     m_needs_update = false;
+    m_acoef_changed = false;
+    m_scalars_changed = false;
 }
 
 template <typename MF>
@@ -770,12 +788,13 @@ MLABecLaplacianT<MF>::applyRobinBCTermsCoeffs ()
 {
     if (this->hasRobinBC()) {
         detail::applyRobinBCTermsCoeffs(*this);
+        m_acoef_changed = true;
     }
 }
 
 template <typename MF>
 void
-MLABecLaplacianT<MF>::averageDownCoeffs ()
+MLABecLaplacianT<MF>::averageDownCoeffs (bool average_b)
 {
     BL_PROFILE("MLABecLaplacian::averageDownCoeffs()");
 
@@ -784,17 +803,18 @@ MLABecLaplacianT<MF>::averageDownCoeffs ()
         auto& fine_a_coeffs = m_a_coeffs[amrlev];
         auto& fine_b_coeffs = m_b_coeffs[amrlev];
 
-        averageDownCoeffsSameAmrLevel(amrlev, fine_a_coeffs, fine_b_coeffs);
-        averageDownCoeffsToCoarseAmrLevel(amrlev);
+        averageDownCoeffsSameAmrLevel(amrlev, fine_a_coeffs, fine_b_coeffs, average_b);
+        averageDownCoeffsToCoarseAmrLevel(amrlev, average_b);
     }
 
-    averageDownCoeffsSameAmrLevel(0, m_a_coeffs[0], m_b_coeffs[0]);
+    averageDownCoeffsSameAmrLevel(0, m_a_coeffs[0], m_b_coeffs[0], average_b);
 }
 
 template <typename MF>
 void
 MLABecLaplacianT<MF>::averageDownCoeffsSameAmrLevel (int amrlev, Vector<MF>& a,
-                                                     Vector<Array<MF,AMREX_SPACEDIM> >& b)
+                                                     Vector<Array<MF,AMREX_SPACEDIM> >& b,
+                                                     bool average_b)
 {
     int nmglevs = a.size();
     for (int mglev = 1; mglev < nmglevs; ++mglev)
@@ -818,12 +838,14 @@ MLABecLaplacianT<MF>::averageDownCoeffsSameAmrLevel (int amrlev, Vector<MF>& a,
                                        &(b[mglev][1]),
                                        &(b[mglev][2]))};
 
-        amrex::average_down_faces(fine, crse, ratio, 0);
+        if (average_b) {
+            amrex::average_down_faces(fine, crse, ratio, 0);
+        }
     }
 
     for (int mglev = 1; mglev < nmglevs; ++mglev)
     {
-        if (this->m_overset_mask[amrlev][mglev]) {
+        if (average_b && this->m_overset_mask[amrlev][mglev]) {
             const RT fac = static_cast<RT>(1 << mglev); // 2**mglev
             const RT osfac = RT(2.0)*fac/(fac+RT(1.0));
             const int ncomp = this->getNComp();
@@ -881,7 +903,7 @@ MLABecLaplacianT<MF>::averageDownCoeffsSameAmrLevel (int amrlev, Vector<MF>& a,
 
 template <typename MF>
 void
-MLABecLaplacianT<MF>::averageDownCoeffsToCoarseAmrLevel (int flev)
+MLABecLaplacianT<MF>::averageDownCoeffsToCoarseAmrLevel (int flev, bool average_b)
 {
     auto& fine_a_coeffs = m_a_coeffs[flev  ].back();
     auto& fine_b_coeffs = m_b_coeffs[flev  ].back();
@@ -897,9 +919,11 @@ MLABecLaplacianT<MF>::averageDownCoeffsToCoarseAmrLevel (int flev)
         amrex::average_down(fine_a_coeffs, crse_a_coeffs, 0, 1, ratio);
     }
 
-    amrex::average_down_faces(amrex::GetArrOfConstPtrs(fine_b_coeffs),
-                              amrex::GetArrOfPtrs(crse_b_coeffs),
-                              ratio, this->m_geom[flev-1][0]);
+    if (average_b) {
+        amrex::average_down_faces(amrex::GetArrOfConstPtrs(fine_b_coeffs),
+                                  amrex::GetArrOfPtrs(crse_b_coeffs),
+                                  ratio, this->m_geom[flev-1][0]);
+    }
 }
 
 template <typename MF>

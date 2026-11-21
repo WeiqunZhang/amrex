@@ -97,6 +97,7 @@ MLEBABecLap::define (const Vector<Geometry>& a_geom,
 void
 MLEBABecLap::define_ab_coeffs ()
 {
+    m_needs_update = true; // new, unset coefficients
     m_a_coeffs.resize(m_num_amr_levels);
     m_b_coeffs.resize(m_num_amr_levels);
     m_cc_mask.resize(m_num_amr_levels);
@@ -166,6 +167,8 @@ MLEBABecLap::setPhiOnCentroid ()
 void
 MLEBABecLap::setScalars (Real a, Real b)
 {
+    // The averages of a depend on whether a_scalar is 0.
+    if (a == 0.0 || m_a_scalar == 0.0) { m_acoef_changed = true; }
     m_a_scalar = a;
     m_b_scalar = b;
     if (a == 0.0)
@@ -176,7 +179,7 @@ MLEBABecLap::setScalars (Real a, Real b)
         }
         m_acoef_set = true;
     }
-    m_needs_update = true;
+    m_scalars_changed = true;
     m_scalars_set = true;
 }
 
@@ -184,7 +187,7 @@ void
 MLEBABecLap::setACoeffs (int amrlev, const MultiFab& alpha)
 {
     MultiFab::Copy(m_a_coeffs[amrlev][0], alpha, 0, 0, 1, 0);
-    m_needs_update = true;
+    m_acoef_changed = true;
     m_acoef_set = true;
 }
 
@@ -192,7 +195,7 @@ void
 MLEBABecLap::setACoeffs (int amrlev, Real alpha)
 {
     m_a_coeffs[amrlev][0].setVal(alpha);
-    m_needs_update = true;
+    m_acoef_changed = true;
     m_acoef_set = true;
 }
 
@@ -830,7 +833,7 @@ MLEBABecLap::applyInhomogNeumannTerm (int amrlev, MultiFab& rhs) const
 }
 
 void
-MLEBABecLap::averageDownCoeffs ()
+MLEBABecLap::averageDownCoeffs (bool average_b)
 {
     for (int amrlev = m_num_amr_levels-1; amrlev > 0; --amrlev)
     {
@@ -838,14 +841,14 @@ MLEBABecLap::averageDownCoeffs ()
         auto& fine_b_coeffs = m_b_coeffs[amrlev];
 
         averageDownCoeffsSameAmrLevel(amrlev, fine_a_coeffs, fine_b_coeffs,
-                                      amrex::GetVecOfPtrs(m_eb_b_coeffs[amrlev]));
-        averageDownCoeffsToCoarseAmrLevel(amrlev);
+                                      amrex::GetVecOfPtrs(m_eb_b_coeffs[amrlev]), average_b);
+        averageDownCoeffsToCoarseAmrLevel(amrlev, average_b);
     }
 
     averageDownCoeffsSameAmrLevel(0, m_a_coeffs[0], m_b_coeffs[0],
-                                  amrex::GetVecOfPtrs(m_eb_b_coeffs[0]));
+                                  amrex::GetVecOfPtrs(m_eb_b_coeffs[0]), average_b);
 
-    for (int amrlev = 0; amrlev < m_num_amr_levels; ++amrlev) {
+    for (int amrlev = 0; amrlev < m_num_amr_levels && average_b; ++amrlev) {
         for (int mglev = 0; mglev < m_num_mg_levels[amrlev]; ++mglev) {
             for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
                 m_b_coeffs[amrlev][mglev][idim].FillBoundary(m_geom[amrlev][mglev].periodicity());
@@ -868,7 +871,8 @@ MLEBABecLap::averageDownEBPhi ()
 void
 MLEBABecLap::averageDownCoeffsSameAmrLevel (int amrlev, Vector<MultiFab>& a,
                                             Vector<Array<MultiFab,AMREX_SPACEDIM> >& b,
-                                            const Vector<MultiFab*>& b_eb)
+                                            const Vector<MultiFab*>& b_eb,
+                                            bool average_b)
 {
     auto nmglevs = static_cast<int>(a.size());
     for (int mglev = 1; mglev < nmglevs; ++mglev)
@@ -884,20 +888,22 @@ MLEBABecLap::averageDownCoeffsSameAmrLevel (int amrlev, Vector<MultiFab>& a,
             amrex::EB_average_down(a[mglev-1], a[mglev], 0, 1, ratio);
         }
 
-        amrex::EB_average_down_faces(amrex::GetArrOfConstPtrs(b[mglev-1]),
-                                     amrex::GetArrOfPtrs(b[mglev]),
-                                     ratio, 0);
+        if (average_b) {
+            amrex::EB_average_down_faces(amrex::GetArrOfConstPtrs(b[mglev-1]),
+                                         amrex::GetArrOfPtrs(b[mglev]),
+                                         ratio, 0);
 
-        if (b_eb[mglev])
-        {
-            amrex::EB_average_down_boundaries(*b_eb[mglev-1], *b_eb[mglev],
-                                              ratio, 0);
+            if (b_eb[mglev])
+            {
+                amrex::EB_average_down_boundaries(*b_eb[mglev-1], *b_eb[mglev],
+                                                  ratio, 0);
+            }
         }
     }
 
     for (int mglev = 1; mglev < nmglevs; ++mglev)
     {
-        if (m_overset_mask[amrlev][mglev]) {
+        if (average_b && m_overset_mask[amrlev][mglev]) {
             const Real fac = static_cast<Real>(1 << mglev); // 2**mglev
             const Real osfac = Real(2.0)*fac/(fac+Real(1.0));
             const int ncomp = getNComp();
@@ -954,7 +960,7 @@ MLEBABecLap::averageDownCoeffsSameAmrLevel (int amrlev, Vector<MultiFab>& a,
 }
 
 void
-MLEBABecLap::averageDownCoeffsToCoarseAmrLevel (int flev)
+MLEBABecLap::averageDownCoeffsToCoarseAmrLevel (int flev, bool average_b)
 {
     auto const& fine_a_coeffs = m_a_coeffs[flev  ].back();
     auto const& fine_b_coeffs = m_b_coeffs[flev  ].back();
@@ -967,12 +973,14 @@ MLEBABecLap::averageDownCoeffsToCoarseAmrLevel (int flev)
         amrex::EB_average_down(fine_a_coeffs, crse_a_coeffs, 0, 1, mg_coarsen_ratio);
     }
 
-    amrex::EB_average_down_faces(amrex::GetArrOfConstPtrs(fine_b_coeffs),
-                                 amrex::GetArrOfPtrs(crse_b_coeffs),
-                                 IntVect(mg_coarsen_ratio), m_geom[flev-1][0]);
+    if (average_b) {
+        amrex::EB_average_down_faces(amrex::GetArrOfConstPtrs(fine_b_coeffs),
+                                     amrex::GetArrOfPtrs(crse_b_coeffs),
+                                     IntVect(mg_coarsen_ratio), m_geom[flev-1][0]);
 
-    if (fine_eb_b_coeffs) {
-        amrex::EB_average_down_boundaries(*fine_eb_b_coeffs, *crse_eb_b_coeffs, mg_coarsen_ratio, 0);
+        if (fine_eb_b_coeffs) {
+            amrex::EB_average_down_boundaries(*fine_eb_b_coeffs, *crse_eb_b_coeffs, mg_coarsen_ratio, 0);
+        }
     }
 }
 
@@ -1022,6 +1030,8 @@ MLEBABecLap::prepareForSolve ()
     }
 
     m_needs_update = false;
+    m_acoef_changed = false;
+    m_scalars_changed = false;
 }
 
 void
@@ -1645,8 +1655,11 @@ MLEBABecLap::update ()
 
     applyRobinBCTermsCoeffs();
 
-    averageDownCoeffs();
-    averageDownEBPhi();
+    // Nothing to average if only the scalars have changed.
+    if (m_needs_update || m_acoef_changed) {
+        averageDownCoeffs(m_needs_update);
+        averageDownEBPhi();
+    }
 
     m_is_singular.clear();
     m_is_singular.resize(m_num_amr_levels, false);
@@ -1674,6 +1687,8 @@ MLEBABecLap::update ()
     }
 
     m_needs_update = false;
+    m_acoef_changed = false;
+    m_scalars_changed = false;
 }
 
 void
@@ -1760,6 +1775,7 @@ MLEBABecLap::applyRobinBCTermsCoeffs ()
 {
     if (this->hasRobinBC()) {
         detail::applyRobinBCTermsCoeffs(*this);
+        m_acoef_changed = true;
     }
 }
 
