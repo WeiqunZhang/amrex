@@ -190,8 +190,29 @@ int main (int argc, char* argv[])
             });
         }
 #endif
+        // Use the solver on a coarser domain first, then define it again and
+        // solve twice.
+        FFT::Stokes<MultiFab> stokes;
+        if (domain.coarsenable(2) && ba.coarsenable(2))
         {
-            FFT::Stokes stokes(geom, fft_bc);
+            Geometry cgeom(amrex::coarsen(domain,2), geom.ProbDomain(),
+                           CoordSys::cartesian, {AMREX_D_DECL(1,1,1)});
+            BoxArray cba = amrex::coarsen(ba,2);
+            Array<MultiFab,AMREX_SPACEDIM> cvel, crhs;
+            for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                BoxArray const& fba = amrex::convert(cba, IntVect::TheDimensionVector(idim));
+                cvel[idim].define(fba, dm, 1, 0);
+                crhs[idim].define(fba, dm, 1, 0);
+                crhs[idim].setVal(1._rt);
+            }
+            MultiFab cpres(cba, dm, 1, 0);
+            stokes.define(cgeom);
+            stokes.solve(AMREX_D_DECL(cvel[0], cvel[1], cvel[2]), cpres,
+                         AMREX_D_DECL(crhs[0], crhs[1], crhs[2]), alpha, eta);
+        }
+        stokes.define(geom, fft_bc);
+        for (int isolve = 0; isolve < 2; ++isolve)
+        {
             stokes.solve(AMREX_D_DECL(u_mf2, v_mf2, w_mf2), pres_return,
                          AMREX_D_DECL(rhsx, rhsy, rhsz), alpha, eta);
 

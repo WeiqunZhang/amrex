@@ -120,6 +120,13 @@ public:
             });
         }
 #endif
+
+        m_phat.clear();
+        m_rxhat.clear();
+        m_ryhat.clear();
+#if (AMREX_SPACEDIM == 3)
+        m_rzhat.clear();
+#endif
     }
 
     /**
@@ -164,6 +171,12 @@ private:
     IntVect m_domain_lo;
     Geometry m_geom;
     Array<std::pair<Boundary,Boundary>,AMREX_SPACEDIM> m_bc;
+    // Spectral work arrays, kept across solves. Declared before m_r2c, whose
+    // destructor waits for queued work that may still use them.
+    cMF m_phat, m_rxhat, m_ryhat;
+#if (AMREX_SPACEDIM == 3)
+    cMF m_rzhat;
+#endif
     std::unique_ptr<R2C<typename MF::value_type>> m_r2c;
     // Freed stream-ordered: queued kernels may still read them.
     Array<Gpu::AsyncVector<typename MF::value_type>,AMREX_SPACEDIM> m_cosm1;
@@ -244,19 +257,26 @@ void Stokes<MF>::solve (MF& U,
     auto& r2c = *m_r2c;
     auto const& dxinv = m_geom.InvCellSizeArray();
     auto const scaling = r2c.scalingFactor();
-    auto const& [cba, cdm] = r2c.getSpectralDataLayout();
+    if (m_phat.empty()) {
+        auto const& [cba, cdm] = r2c.getSpectralDataLayout();
+        m_phat.define(cba, cdm, 1, 0);
+        m_rxhat.define(cba, cdm, 1, 0);
+        m_ryhat.define(cba, cdm, 1, 0);
+#if (BL_SPACEDIM == 3)
+        m_rzhat.define(cba, cdm, 1, 0);
+#endif
+    }
 
-    MFInfo const info = MFInfo().SetArena(The_Async_Arena());
-    cMF phat(cba, cdm, 1, 0, info);
+    cMF& phat = m_phat;
 
-    cMF rxhat(cba,cdm,1,0,info);
+    cMF& rxhat = m_rxhat;
     r2c.forward(*rhsxmf, rxhat);
 
-    cMF ryhat(cba,cdm,1,0,info);
+    cMF& ryhat = m_ryhat;
     r2c.forward(*rhsymf, ryhat);
 
 #if (BL_SPACEDIM == 3)
-    cMF rzhat(cba,cdm,1,0,info);
+    cMF& rzhat = m_rzhat;
     r2c.forward(*rhszmf, rzhat);
 #endif
 
@@ -275,7 +295,7 @@ void Stokes<MF>::solve (MF& U,
 #if (BL_SPACEDIM == 3)
         auto const& rz = rzhat[mfi].array();
 #endif
-        ParallelFor(pb, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+        ParallelForOMP(pb, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
         {
             GpuArray<T,AMREX_SPACEDIM> cm1{AMREX_D_DECL(cm1k[0][i],cm1k[1][j],cm1k[2][k])};
             GpuArray<T,AMREX_SPACEDIM> sk {AMREX_D_DECL(sink[0][i],sink[1][j],sink[2][k])};
