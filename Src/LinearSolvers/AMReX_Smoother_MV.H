@@ -57,6 +57,7 @@ public:
 
     /**
      * \brief Apply the smoother to solve approximately for \p xvec.
+     * On GPUs, it is asynchronous with respect to the host.
      *
      * \param xvec               Solution vector updated in place.
      * \param bvec               RHS vector.
@@ -94,7 +95,6 @@ public:
                         });
             }
         }
-        Gpu::streamSynchronize();
     }
 
 private:
@@ -191,6 +191,7 @@ public:
 
     /**
      * \brief Apply the smoother to solve approximately for \p xvec.
+     * On GPUs, it is asynchronous with respect to the host.
      *
      * \param xvec               Solution vector updated in place.
      * \param bvec               RHS vector.
@@ -259,7 +260,6 @@ public:
                 rho_old = rho;
             }
         }
-        Gpu::streamSynchronize();
     }
 
 private:

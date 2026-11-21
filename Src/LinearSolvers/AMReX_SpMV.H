@@ -26,9 +26,11 @@ template <typename T, typename Index = Long>
  * \param py    Destination vector (length nrows).
  * \param A     CSR view of the matrix.
  * \param px    Source vector (length ncols).
+ * \param cache Optional GPU library state for \p A, set up on first use and
+ *              reused while the arrays of \p A are unchanged.
  */
 void SpMV (Long nrows, Long ncols, T* AMREX_RESTRICT py, CsrView<T const,Index> const& A,
-           T const* AMREX_RESTRICT px)
+           T const* AMREX_RESTRICT px, detail::SpMVCache* cache = nullptr)
 {
     T const* AMREX_RESTRICT mat = A.mat;
     auto const* AMREX_RESTRICT col = A.col_index;
@@ -44,11 +46,10 @@ void SpMV (Long nrows, Long ncols, T* AMREX_RESTRICT py, CsrView<T const,Index> 
         return;
     }
 
-#if defined(AMREX_USE_CUDA)
+    detail::SpMVCache local_cache;
+    auto& c = cache ? *cache : local_cache;
 
-    cusparseHandle_t handle;
-    AMREX_CUSPARSE_SAFE_CALL(cusparseCreate(&handle));
-    AMREX_CUSPARSE_SAFE_CALL(cusparseSetStream(handle, Gpu::gpuStream()));
+#if defined(AMREX_USE_CUDA)
 
     cudaDataType data_type;
     if constexpr (std::is_same_v<T,float>) {
@@ -63,54 +64,45 @@ void SpMV (Long nrows, Long ncols, T* AMREX_RESTRICT py, CsrView<T const,Index> 
         amrex::Abort("SpMV: unsupported data type");
     }
 
-    // cuSPARSE needs the same index type for the row offsets and the
-    // column indices (mixed types came with CUDA 13.3).
-    constexpr cusparseIndexType_t index_type = std::is_same_v<Index,int>
-        ? CUSPARSE_INDEX_32I : CUSPARSE_INDEX_64I;
-
-    cusparseSpMatDescr_t mat_descr;
-    AMREX_CUSPARSE_SAFE_CALL
-        (cusparseCreateCsr(&mat_descr, nrows, ncols, nnz,
-                           (void*)row, (void*)col, (void*)mat,
-                           index_type, index_type, CUSPARSE_INDEX_BASE_ZERO,
-                           data_type));
-
-    cusparseDnVecDescr_t x_descr;
-    AMREX_CUSPARSE_SAFE_CALL(cusparseCreateDnVec(&x_descr, ncols, (void*)px, data_type));
-
-    cusparseDnVecDescr_t y_descr;
-    AMREX_CUSPARSE_SAFE_CALL(cusparseCreateDnVec(&y_descr, nrows, (void*)py, data_type));
-
     T alpha = T(1);
     T beta = T(0);
 
-    std::size_t buffer_size;
+    if (c.handle == nullptr) {
+        AMREX_CUSPARSE_SAFE_CALL(cusparseCreate(&c.handle));
+
+        // cuSPARSE needs the same index type for the row offsets and the
+        // column indices (mixed types came with CUDA 13.3).
+        constexpr cusparseIndexType_t index_type = std::is_same_v<Index,int>
+            ? CUSPARSE_INDEX_32I : CUSPARSE_INDEX_64I;
+
+        AMREX_CUSPARSE_SAFE_CALL
+            (cusparseCreateCsr(&c.mat, nrows, ncols, nnz,
+                               (void*)row, (void*)col, (void*)mat,
+                               index_type, index_type, CUSPARSE_INDEX_BASE_ZERO,
+                               data_type));
+        AMREX_CUSPARSE_SAFE_CALL(cusparseCreateDnVec(&c.x, ncols, (void*)px, data_type));
+        AMREX_CUSPARSE_SAFE_CALL(cusparseCreateDnVec(&c.y, nrows, (void*)py, data_type));
+
+        std::size_t buffer_size;
+        AMREX_CUSPARSE_SAFE_CALL
+            (cusparseSpMV_bufferSize(c.handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                     &alpha, c.mat, c.x, &beta, c.y,
+                                     data_type, CUSPARSE_SPMV_ALG_DEFAULT,
+                                     &buffer_size));
+
+        c.buffer = (void*)The_Async_Arena()->alloc(buffer_size);
+    } else {
+        AMREX_CUSPARSE_SAFE_CALL(cusparseDnVecSetValues(c.x, (void*)px));
+        AMREX_CUSPARSE_SAFE_CALL(cusparseDnVecSetValues(c.y, (void*)py));
+    }
+    AMREX_CUSPARSE_SAFE_CALL(cusparseSetStream(c.handle, Gpu::gpuStream()));
+
     AMREX_CUSPARSE_SAFE_CALL
-        (cusparseSpMV_bufferSize(handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
-                                 &alpha, mat_descr, x_descr, &beta, y_descr,
-                                 data_type, CUSPARSE_SPMV_ALG_DEFAULT,
-                                 &buffer_size));
-
-    auto* pbuffer = (void*)The_Async_Arena()->alloc(buffer_size);
-
-    AMREX_CUSPARSE_SAFE_CALL
-        (cusparseSpMV(handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
-                      &alpha, mat_descr, x_descr, &beta, y_descr,
-                      data_type, CUSPARSE_SPMV_ALG_DEFAULT, pbuffer));
-
-    AMREX_CUSPARSE_SAFE_CALL(cusparseDestroySpMat(mat_descr));
-    AMREX_CUSPARSE_SAFE_CALL(cusparseDestroyDnVec(x_descr));
-    // No sync needed: the descriptors are host objects, cusparseDestroy defers
-    // the release of GPU resources, and the buffer is freed in stream order.
-    AMREX_CUSPARSE_SAFE_CALL(cusparseDestroyDnVec(y_descr));
-    AMREX_CUSPARSE_SAFE_CALL(cusparseDestroy(handle));
-    The_Async_Arena()->free(pbuffer);
+        (cusparseSpMV(c.handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                      &alpha, c.mat, c.x, &beta, c.y,
+                      data_type, CUSPARSE_SPMV_ALG_DEFAULT, c.buffer));
 
 #elif defined(AMREX_USE_HIP)
-
-    rocsparse_handle handle;
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_create_handle(&handle));
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_set_stream(handle, Gpu::gpuStream()));
 
     rocsparse_datatype data_type;
     if constexpr (std::is_same_v<T,float>) {
@@ -125,167 +117,160 @@ void SpMV (Long nrows, Long ncols, T* AMREX_RESTRICT py, CsrView<T const,Index> 
         amrex::Abort("SpMV: unsupported data type");
     }
 
-    constexpr rocsparse_indextype index_type = std::is_same_v<Index,int>
-        ? rocsparse_indextype_i32 : rocsparse_indextype_i64;
-
-    rocsparse_spmat_descr mat_descr;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_create_csr_descr(&mat_descr, nrows, ncols, nnz,
-                                   (void*)row, (void*)col, (void*)mat,
-                                   index_type, index_type,
-                                   rocsparse_index_base_zero, data_type));
-
-    rocsparse_dnvec_descr x_descr;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_create_dnvec_descr(&x_descr, ncols, (void*)px, data_type));
-
-    rocsparse_dnvec_descr y_descr;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_create_dnvec_descr(&y_descr, nrows, (void*)py, data_type));
-
     T alpha = T(1.0);
     T beta = T(0.0);
 
 #if (HIP_VERSION_MAJOR >= 7)
-
-    rocsparse_spmv_descr spmv_descr;
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_create_spmv_descr(&spmv_descr));
-
-
     rocsparse_error p_error[1] = {};
+#endif
 
-    const rocsparse_spmv_alg spmv_alg = rocsparse_spmv_alg_csr_adaptive;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv_set_input(handle, spmv_descr, rocsparse_spmv_input_alg,
-                                 &spmv_alg, sizeof(spmv_alg), p_error));
+    if (c.handle == nullptr) {
+        AMREX_ROCSPARSE_SAFE_CALL(rocsparse_create_handle(&c.handle));
+        AMREX_ROCSPARSE_SAFE_CALL(rocsparse_set_stream(c.handle, Gpu::gpuStream()));
 
-    const rocsparse_operation spmv_operation = rocsparse_operation_none;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv_set_input(handle, spmv_descr, rocsparse_spmv_input_operation,
-                                 &spmv_operation, sizeof(spmv_operation), p_error));
+        constexpr rocsparse_indextype index_type = std::is_same_v<Index,int>
+            ? rocsparse_indextype_i32 : rocsparse_indextype_i64;
 
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv_set_input(handle, spmv_descr, rocsparse_spmv_input_scalar_datatype,
-                                 &data_type, sizeof(data_type), p_error));
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_create_csr_descr(&c.mat, nrows, ncols, nnz,
+                                       (void*)row, (void*)col, (void*)mat,
+                                       index_type, index_type,
+                                       rocsparse_index_base_zero, data_type));
 
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv_set_input(handle, spmv_descr, rocsparse_spmv_input_compute_datatype,
-                                 &data_type, sizeof(data_type), p_error));
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_create_dnvec_descr(&c.x, ncols, (void*)px, data_type));
 
-    std::size_t buffer_size = 0;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_v2_spmv_buffer_size(handle, spmv_descr, mat_descr, x_descr, y_descr,
-                                      rocsparse_v2_spmv_stage_analysis, // buffer size for analysis
-                                      &buffer_size, p_error));
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_create_dnvec_descr(&c.y, nrows, (void*)py, data_type));
 
-    void* pbuffer = nullptr;
-    if (buffer_size > 0) {
-        pbuffer = (void*)The_Arena()->alloc(buffer_size);
-    }
+#if (HIP_VERSION_MAJOR >= 7)
 
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_v2_spmv(handle, spmv_descr, &alpha, mat_descr, x_descr, &beta, y_descr,
-                          rocsparse_v2_spmv_stage_analysis, // analysis stage
-                          buffer_size, pbuffer, p_error));
+        AMREX_ROCSPARSE_SAFE_CALL(rocsparse_create_spmv_descr(&c.spmv));
 
-    if (pbuffer) {
-        The_Arena()->free(pbuffer);
-    }
+        const rocsparse_spmv_alg spmv_alg = rocsparse_spmv_alg_csr_adaptive;
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_spmv_set_input(c.handle, c.spmv, rocsparse_spmv_input_alg,
+                                     &spmv_alg, sizeof(spmv_alg), p_error));
 
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_v2_spmv_buffer_size(handle, spmv_descr, mat_descr, x_descr, y_descr,
-                                      rocsparse_v2_spmv_stage_compute, // buffer size for compute
-                                      &buffer_size, p_error));
+        const rocsparse_operation spmv_operation = rocsparse_operation_none;
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_spmv_set_input(c.handle, c.spmv, rocsparse_spmv_input_operation,
+                                     &spmv_operation, sizeof(spmv_operation), p_error));
 
-    if (buffer_size > 0) {
-        pbuffer = (void*)The_Arena()->alloc(buffer_size);
-    } else {
-        pbuffer = nullptr;
-    }
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_spmv_set_input(c.handle, c.spmv, rocsparse_spmv_input_scalar_datatype,
+                                     &data_type, sizeof(data_type), p_error));
 
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_v2_spmv(handle, spmv_descr, &alpha, mat_descr, x_descr, &beta, y_descr,
-                          rocsparse_v2_spmv_stage_compute, // compute stage
-                          buffer_size, pbuffer, p_error));
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_spmv_set_input(c.handle, c.spmv, rocsparse_spmv_input_compute_datatype,
+                                     &data_type, sizeof(data_type), p_error));
+
+        std::size_t buffer_size = 0;
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_v2_spmv_buffer_size(c.handle, c.spmv, c.mat, c.x, c.y,
+                                          rocsparse_v2_spmv_stage_analysis, // buffer size for analysis
+                                          &buffer_size, p_error));
+
+        void* pbuffer = nullptr;
+        if (buffer_size > 0) {
+            pbuffer = (void*)The_Arena()->alloc(buffer_size);
+        }
+
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_v2_spmv(c.handle, c.spmv, &alpha, c.mat, c.x, &beta, c.y,
+                              rocsparse_v2_spmv_stage_analysis, // analysis stage
+                              buffer_size, pbuffer, p_error));
+
+        if (pbuffer) {
+            The_Arena()->free(pbuffer);
+        }
+
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_v2_spmv_buffer_size(c.handle, c.spmv, c.mat, c.x, c.y,
+                                          rocsparse_v2_spmv_stage_compute, // buffer size for compute
+                                          &c.buffer_size, p_error));
+
+        if (c.buffer_size > 0) {
+            c.buffer = (void*)The_Arena()->alloc(c.buffer_size);
+        }
 
 #elif (HIP_VERSION_MAJOR == 6)
 
-    std::size_t buffer_size = 0;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv(handle, rocsparse_operation_none, &alpha, mat_descr, x_descr,
-                       &beta, y_descr, data_type, rocsparse_spmv_alg_default,
-                       rocsparse_spmv_stage_buffer_size, // buffer size stage
-                       &buffer_size, nullptr));
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_spmv(c.handle, rocsparse_operation_none, &alpha, c.mat, c.x,
+                           &beta, c.y, data_type, rocsparse_spmv_alg_default,
+                           rocsparse_spmv_stage_buffer_size, // buffer size stage
+                           &c.buffer_size, nullptr));
 
-    void* pbuffer = nullptr;
-    if (buffer_size > 0) {
-        pbuffer = (void*)The_Arena()->alloc(buffer_size);
-    }
+        if (c.buffer_size > 0) {
+            c.buffer = (void*)The_Arena()->alloc(c.buffer_size);
+        }
 
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv(handle, rocsparse_operation_none, &alpha, mat_descr, x_descr,
-                       &beta, y_descr, data_type, rocsparse_spmv_alg_default,
-                       rocsparse_spmv_stage_preprocess, // preprocess stage
-                       &buffer_size, pbuffer));
-
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv(handle, rocsparse_operation_none, &alpha, mat_descr, x_descr,
-                       &beta, y_descr, data_type, rocsparse_spmv_alg_default,
-                       rocsparse_spmv_stage_compute, // compute stage
-                       &buffer_size, pbuffer));
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_spmv(c.handle, rocsparse_operation_none, &alpha, c.mat, c.x,
+                           &beta, c.y, data_type, rocsparse_spmv_alg_default,
+                           rocsparse_spmv_stage_preprocess, // preprocess stage
+                           &c.buffer_size, c.buffer));
 
 #else /* HIP_VERSION_MAJOR < 6 */
 
-    std::size_t buffer_size = 0;
-    AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv(handle, rocsparse_operation_none, &alpha, mat_descr, x_descr,
-                       &beta, y_descr, data_type, rocsparse_spmv_alg_default,
-                       &buffer_size, nullptr));
+        AMREX_ROCSPARSE_SAFE_CALL(
+            rocsparse_spmv(c.handle, rocsparse_operation_none, &alpha, c.mat, c.x,
+                           &beta, c.y, data_type, rocsparse_spmv_alg_default,
+                           &c.buffer_size, nullptr));
 
-    void* pbuffer = nullptr;
-    if (buffer_size > 0) {
-        pbuffer = (void*)The_Arena()->alloc(buffer_size);
+        if (c.buffer_size > 0) {
+            c.buffer = (void*)The_Arena()->alloc(c.buffer_size);
+        }
+
+#endif /* HIP_VERSION_MAJOR */
+    } else {
+        AMREX_ROCSPARSE_SAFE_CALL(rocsparse_set_stream(c.handle, Gpu::gpuStream()));
+        AMREX_ROCSPARSE_SAFE_CALL(rocsparse_dnvec_set_values(c.x, (void*)px));
+        AMREX_ROCSPARSE_SAFE_CALL(rocsparse_dnvec_set_values(c.y, (void*)py));
     }
 
+#if (HIP_VERSION_MAJOR >= 7)
+
     AMREX_ROCSPARSE_SAFE_CALL(
-        rocsparse_spmv(handle, rocsparse_operation_none, &alpha, mat_descr, x_descr,
-                       &beta, y_descr, data_type, rocsparse_spmv_alg_default,
-                       &buffer_size, pbuffer));
+        rocsparse_v2_spmv(c.handle, c.spmv, &alpha, c.mat, c.x, &beta, c.y,
+                          rocsparse_v2_spmv_stage_compute, // compute stage
+                          c.buffer_size, c.buffer, p_error));
+    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_destroy_error(p_error[0]));
+
+#elif (HIP_VERSION_MAJOR == 6)
+
+    AMREX_ROCSPARSE_SAFE_CALL(
+        rocsparse_spmv(c.handle, rocsparse_operation_none, &alpha, c.mat, c.x,
+                       &beta, c.y, data_type, rocsparse_spmv_alg_default,
+                       rocsparse_spmv_stage_compute, // compute stage
+                       &c.buffer_size, c.buffer));
+
+#else /* HIP_VERSION_MAJOR < 6 */
+
+    AMREX_ROCSPARSE_SAFE_CALL(
+        rocsparse_spmv(c.handle, rocsparse_operation_none, &alpha, c.mat, c.x,
+                       &beta, c.y, data_type, rocsparse_spmv_alg_default,
+                       &c.buffer_size, c.buffer));
 
 #endif /* HIP_VERSION_MAJOR */
 
-    Gpu::streamSynchronize();
-
-#if (HIP_VERSION_MAJOR >= 7)
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_destroy_error(p_error[0]));
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_destroy_spmv_descr(spmv_descr));
-#endif
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_destroy_spmat_descr(mat_descr));
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_destroy_dnvec_descr(x_descr));
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_destroy_dnvec_descr(y_descr));
-    AMREX_ROCSPARSE_SAFE_CALL(rocsparse_destroy_handle(handle));
-    if (pbuffer) {
-        The_Arena()->free(pbuffer);
-    }
-
 #elif defined(AMREX_USE_SYCL)
 
-    mkl::sparse::matrix_handle_t handle{};
-    mkl::sparse::init_matrix_handle(&handle);
+    if (c.mat == nullptr) {
+        mkl::sparse::init_matrix_handle(&c.mat);
 
 #if defined(INTEL_MKL_VERSION) && (INTEL_MKL_VERSION < 20250300)
-    amrex::ignore_unused(nnz);
-    mkl::sparse::set_csr_data(Gpu::Device::streamQueue(), handle, Index(nrows), Index(ncols),
-                              mkl::index_base::zero, (Index*)row, (Index*)col, (T*)mat);
+        amrex::ignore_unused(nnz);
+        mkl::sparse::set_csr_data(Gpu::Device::streamQueue(), c.mat, Index(nrows), Index(ncols),
+                                  mkl::index_base::zero, (Index*)row, (Index*)col, (T*)mat);
 #else
-    mkl::sparse::set_csr_data(Gpu::Device::streamQueue(), handle, Index(nrows), Index(ncols),
-                              Index(nnz), mkl::index_base::zero, (Index*)row, (Index*)col, (T*)mat);
+        mkl::sparse::set_csr_data(Gpu::Device::streamQueue(), c.mat, Index(nrows), Index(ncols),
+                                  Index(nnz), mkl::index_base::zero, (Index*)row, (Index*)col, (T*)mat);
 #endif
+    }
     mkl::sparse::gemv(Gpu::Device::streamQueue(), mkl::transpose::nontrans,
-                      T(1), handle, px, T(0), py);
-
-    auto ev = mkl::sparse::release_matrix_handle(Gpu::Device::streamQueue(), &handle);
-    ev.wait();
+                      T(1), c.mat, px, T(0), py);
 
 #endif
 
@@ -293,7 +278,7 @@ void SpMV (Long nrows, Long ncols, T* AMREX_RESTRICT py, CsrView<T const,Index> 
 
 #else
 
-    amrex::ignore_unused(ncols);
+    amrex::ignore_unused(ncols, cache);
 
 #ifdef AMREX_USE_OMP
 #pragma omp parallel for
@@ -326,9 +311,13 @@ void SpMV (AlgVector<T,AllocV>& y, SpMatrix<T,AllocM> const& A,
     Am.setColumnPartition(x.partition());
     Am.startComm_mv(x);
 
+#ifdef AMREX_USE_GPU
+    if (!Am.m_spmv) { Am.m_spmv = std::make_unique<detail::SpMVCache>(); }
+#endif
+
     // Diagonal part
     SpMV<T,int>(y.numLocalRows(), x.numLocalRows(), y.data(), A.m_csr_local.const_view(),
-                x.data());
+                x.data(), Am.m_spmv.get());
 
     Am.finishComm_mv(y);
 }
