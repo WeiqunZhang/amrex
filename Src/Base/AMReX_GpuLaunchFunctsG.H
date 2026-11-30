@@ -1086,9 +1086,9 @@ ParallelForRNG (T n, L const& f)
                         amrex::min(ec.numBlocks.x, Gpu::Device::maxBlocksPerLaunch()),
                         ec.numThreads, 0, Gpu::gpuStream(),
     [=] AMREX_GPU_DEVICE () noexcept {
-        Long tid = Long(AMREX_GPU_MAX_THREADS)*blockIdx.x+threadIdx.x;
+        auto const tid = std::uint64_t(AMREX_GPU_MAX_THREADS)*blockIdx.x+threadIdx.x;
         RandomEngine engine{&(rand_state[tid])};
-        for (Long i = tid, stride = Long(AMREX_GPU_MAX_THREADS)*gridDim.x; i < Long(n); i += stride) {
+        for (std::uint64_t i = tid, stride = std::uint64_t(AMREX_GPU_MAX_THREADS)*gridDim.x; i < std::uint64_t(n); i += stride) {
             f(T(i),engine);
         }
     });

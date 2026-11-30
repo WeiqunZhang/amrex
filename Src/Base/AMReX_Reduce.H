@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <concepts>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -965,9 +966,9 @@ public:
             if (threadIdx.x == 0 && static_cast<int>(blockIdx.x) >= nblocks) {
                 dst = r;
             }
-            for (Long i = Long(AMREX_GPU_MAX_THREADS)*blockIdx.x+threadIdx.x,
-                 stride = Long(AMREX_GPU_MAX_THREADS)*gridDim.x;
-                 i < Long(n);
+            for (std::uint64_t i = std::uint64_t(AMREX_GPU_MAX_THREADS)*blockIdx.x+threadIdx.x,
+                 stride = std::uint64_t(AMREX_GPU_MAX_THREADS)*gridDim.x;
+                 i < std::uint64_t(n);
                  i += stride)
             {
                 auto pr = f(N(i));
@@ -1178,6 +1179,7 @@ std::pair<T,T> MinMax (N n, F const& f)
 template <typename T, std::integral N, typename P>
 bool AnyOf (N n, T const* v, P const& pred)
 {
+    if (n <= 0) { return false; }
     Gpu::LaunchSafeGuard lsg(true);
     Gpu::DeviceScalar<int> ds(0);
     int* dp = ds.dataPtr();
@@ -1196,9 +1198,9 @@ bool AnyOf (N n, T const* v, P const& pred)
         if (!(*has_any))
         {
             int r = false;
-            for (Long i = Long(AMREX_GPU_MAX_THREADS)*gh.blockIdx()+gh.threadIdx(),
-                 stride = Long(AMREX_GPU_MAX_THREADS)*gh.gridDim();
-                 i < Long(n) && !r; i += stride)
+            for (std::uint64_t i = std::uint64_t(AMREX_GPU_MAX_THREADS)*gh.blockIdx()+gh.threadIdx(),
+                 stride = std::uint64_t(AMREX_GPU_MAX_THREADS)*gh.gridDim();
+                 i < std::uint64_t(n) && !r; i += stride)
             {
                 r = pred(v[i]) ? 1 : 0;
             }
@@ -1218,9 +1220,9 @@ bool AnyOf (N n, T const* v, P const& pred)
         if (!has_any)
         {
             int r = false;
-            for (Long i = Long(AMREX_GPU_MAX_THREADS)*blockIdx.x+threadIdx.x,
-                 stride = Long(AMREX_GPU_MAX_THREADS)*gridDim.x;
-                 i < Long(n) && !r; i += stride)
+            for (std::uint64_t i = std::uint64_t(AMREX_GPU_MAX_THREADS)*blockIdx.x+threadIdx.x,
+                 stride = std::uint64_t(AMREX_GPU_MAX_THREADS)*gridDim.x;
+                 i < std::uint64_t(n) && !r; i += stride)
             {
                 r = pred(v[i]) ? 1 : 0;
             }
