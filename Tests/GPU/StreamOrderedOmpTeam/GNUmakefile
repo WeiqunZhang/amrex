@@ -1,15 +1,11 @@
 AMREX_HOME := ../../..
 
-# REPRO = not_ready_error or omp_team_order
-REPRO ?= not_ready_error
-EBASE  = $(REPRO)
-
 DEBUG = FALSE
 DIM   = 3
 COMP  = gcc
 
 USE_MPI  = FALSE
-USE_OMP  = FALSE
+USE_OMP  = TRUE
 USE_CUDA = FALSE
 USE_HIP  = FALSE
 
@@ -18,7 +14,7 @@ TINY_PROFILE = FALSE
 
 include $(AMREX_HOME)/Tools/GNUMake/Make.defs
 
-CEXE_sources += $(REPRO).cpp
+CEXE_sources += main.cpp
 include $(AMREX_HOME)/Src/Base/Make.package
 
 include $(AMREX_HOME)/Tools/GNUMake/Make.rules
