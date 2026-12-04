@@ -354,9 +354,33 @@ local_copy_gpu (FabArray<FAB>& dest, const FabArray<FAB>& src, int dcomp, int sc
     ParallelFor(loc_copy_tags, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
                                                             Array4Array4Box<T> const& tag) noexcept
     {
-        Dim3 const di{.x = i, .y = j, .z = k};
+        Dim3 di{.x = i, .y = j, .z = k};
+        if constexpr (requires { DTOS::GpuCopyTileSize(); }) {
+            // Visit the cells tile by tile. This thread takes the cell at
+            // its position in that order, so each cell is still done once.
+            auto const lo = amrex::lbound(tag.dbox);
+            auto const len = amrex::length(tag.dbox);
+            auto const ts = DTOS::GpuCopyTileSize();
+            int const tx = amrex::min(ts.x, len.x);
+            int const ty = amrex::min(ts.y, len.y);
+            int const tz = amrex::min(ts.z, len.z);
+            int r = (i-lo.x) + len.x*((j-lo.y) + len.y*(k-lo.z));
+            int const kt = r / (len.x*len.y*tz);
+            r -= kt*(len.x*len.y*tz);
+            int const hz = amrex::min(tz, len.z-kt*tz);
+            int const jt = r / (len.x*ty*hz);
+            r -= jt*(len.x*ty*hz);
+            int const hy = amrex::min(ty, len.y-jt*ty);
+            int const it = r / (tx*hy*hz);
+            r -= it*(tx*hy*hz);
+            int const hx = amrex::min(tx, len.x-it*tx);
+            int const tk = r / (hx*hy);
+            r -= tk*(hx*hy);
+            int const tj = r / hx;
+            di = Dim3{.x = lo.x+it*tx+(r-tj*hx), .y = lo.y+jt*ty+tj, .z = lo.z+kt*tz+tk};
+        }
         auto const si = dtos(di);
-        tag.dfab(i,j,k,dcomp+n) = detail::call_projection(proj, tag.sfab, si, scomp+n, di);
+        tag.dfab(di.x,di.y,di.z,dcomp+n) = detail::call_projection(proj, tag.sfab, si, scomp+n, di);
     });
     if (!Gpu::inNoSyncRegion()) { Gpu::streamSynchronize(); }
 }
@@ -412,9 +436,33 @@ unpack_recv_buffer_gpu (FabArray<FAB>& mf, int scomp, int ncomp,
     ParallelFor(tags, ncomp, [=] AMREX_GPU_DEVICE (int i, int j, int k, int n,
                                                    Array4Array4Box<T> const& tag) noexcept
     {
-        Dim3 const di{.x = i, .y = j, .z = k};
+        Dim3 di{.x = i, .y = j, .z = k};
+        if constexpr (requires { DTOS::GpuCopyTileSize(); }) {
+            // Visit the cells tile by tile. This thread takes the cell at
+            // its position in that order, so each cell is still done once.
+            auto const lo = amrex::lbound(tag.dbox);
+            auto const len = amrex::length(tag.dbox);
+            auto const ts = DTOS::GpuCopyTileSize();
+            int const tx = amrex::min(ts.x, len.x);
+            int const ty = amrex::min(ts.y, len.y);
+            int const tz = amrex::min(ts.z, len.z);
+            int r = (i-lo.x) + len.x*((j-lo.y) + len.y*(k-lo.z));
+            int const kt = r / (len.x*len.y*tz);
+            r -= kt*(len.x*len.y*tz);
+            int const hz = amrex::min(tz, len.z-kt*tz);
+            int const jt = r / (len.x*ty*hz);
+            r -= jt*(len.x*ty*hz);
+            int const hy = amrex::min(ty, len.y-jt*ty);
+            int const it = r / (tx*hy*hz);
+            r -= it*(tx*hy*hz);
+            int const hx = amrex::min(tx, len.x-it*tx);
+            int const tk = r / (hx*hy);
+            r -= tk*(hx*hy);
+            int const tj = r / hx;
+            di = Dim3{.x = lo.x+it*tx+(r-tj*hx), .y = lo.y+jt*ty+tj, .z = lo.z+kt*tz+tk};
+        }
         auto const si = dtos(di);
-        tag.dfab(i,j,k,scomp+n) = detail::call_projection(proj, tag.sfab, si, n, di);
+        tag.dfab(di.x,di.y,di.z,scomp+n) = detail::call_projection(proj, tag.sfab, si, n, di);
     });
 
     Gpu::streamSynchronize(); // recv buffer is freed by the caller

@@ -2176,6 +2176,12 @@ struct Swap02
     {
         return Dim3{.x = 16, .y = 8, .z = 64};
     }
+
+    // Tile size for the cell order of the GPU copy kernels.
+    [[nodiscard]] static constexpr Dim3 GpuCopyTileSize () noexcept
+    {
+        return Dim3{.x = 16, .y = 1, .z = 16};
+    }
 };
 
 struct RotateFwd
@@ -2235,6 +2241,11 @@ struct RotateBwd
     [[nodiscard]] static constexpr Dim3 CopyTileSize () noexcept
     {
         return Dim3{.x = 16, .y = 8, .z = 64};
+    }
+
+    [[nodiscard]] static constexpr Dim3 GpuCopyTileSize () noexcept
+    {
+        return Dim3{.x = 16, .y = 1, .z = 16};
     }
 };
 
