@@ -424,6 +424,8 @@ int main (int argc, char* argv[])
 #if (AMREX_SPACEDIM == 3)
             // Too short in z for the extra planes in z: no half domain in z.
             test_convolution(Box(IntVect(0), IntVect(n_cell-1,n_cell-1,1)), max_grid_size, 1);
+            // The same in y.
+            test_convolution(Box(IntVect(0), IntVect(n_cell-1,1,n_cell-1)), max_grid_size, 1);
 #endif
 
 #if (AMREX_SPACEDIM == 3)

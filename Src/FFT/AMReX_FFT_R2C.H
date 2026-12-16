@@ -374,11 +374,24 @@ public:
      */
     void post_forward_doit_1 (F const& post_forward);
 
+    /**
+     * \brief CUDA-visible helper of FFT::OpenBCSolver. Not for users.
+     *
+     * \param cmf   Spectral data to fill.
+     * \param nkeep First plane to fill in the unit-stride direction.
+     */
+    void openbc_fill_upper (cMF& cmf, int nkeep);
+
 private:
 
-    // For OpenBCSolver. If openbc_half is true, the real data live on the
-    // lower half of the domain in z only, plus openbc_extra planes above it.
-    R2C (Box const& domain, Info const& info, bool openbc_half, int openbc_extra = 0);
+    // For OpenBCSolver, which does the FFT one dimension at a time. The real
+    // data live on the first openbc_keep planes in y and z only (x is not
+    // used). IntVect(0) means this is not for OpenBCSolver.
+    R2C (Box const& domain, Info const& info, IntVect const& openbc_keep);
+
+    void init_openbc ();
+    void forward_openbc ();
+    void backward_openbc ();
 
     // rx_shift: m_rx holds the result shifted by +rx_shift from outmf's indices.
     void backward_doit (MF& outmf, IntVect const& ngout = IntVect(0),
@@ -509,18 +522,18 @@ private:
 
     bool m_do_alld_fft = false;
     bool m_slab_decomp = false;
-    bool m_openbc_half = false;   // real data on the lower half in z only
-    int m_openbc_extra = 0;       // and on this many planes above it
-    bool m_openbc_mirror = false; // upper half is the mirror image, not zero
+    bool m_openbc = false;        // for OpenBCSolver
+    IntVect m_openbc_keep{0};     // planes of real data kept in y and z
+    bool m_openbc_mirror = false; // planes above are the mirror image, not zero
 };
 
 template <typename T, Direction D, bool C>
 R2C<T,D,C>::R2C (Box const& domain, Info const& info)
-    : R2C<T,D,C>(domain, info, false)
+    : R2C<T,D,C>(domain, info, IntVect(0))
 {}
 
 template <typename T, Direction D, bool C>
-R2C<T,D,C>::R2C (Box const& domain, Info const& info, bool openbc_half, int openbc_extra)
+R2C<T,D,C>::R2C (Box const& domain, Info const& info, IntVect const& openbc_keep)
     : m_real_domain(domain),
       m_spectral_domain_x(make_domain_x(domain)),
 #if (AMREX_SPACEDIM >= 2)
@@ -531,8 +544,8 @@ R2C<T,D,C>::R2C (Box const& domain, Info const& info, bool openbc_half, int open
 #endif
       m_sub_helper(domain),
       m_info(info),
-      m_openbc_half(openbc_half),
-      m_openbc_extra(openbc_half ? openbc_extra : 0)
+      m_openbc(openbc_keep != IntVect(0)),
+      m_openbc_keep(openbc_keep)
 {
     BL_PROFILE("FFT::R2C");
 
@@ -552,10 +565,15 @@ R2C<T,D,C>::R2C (Box const& domain, Info const& info, bool openbc_half, int open
     {
         Box subbox = m_sub_helper.make_box(m_real_domain);
         if (subbox.size() != m_real_domain.size()) {
-            AMREX_ALWAYS_ASSERT(!m_openbc_half);
+            AMREX_ALWAYS_ASSERT(!m_openbc);
             m_r2c_sub = std::make_unique<R2C<T,D,C>>(subbox, m_info);
             return;
         }
+    }
+
+    if (m_openbc) {
+        init_openbc();
+        return;
     }
 
     int myproc = ParallelContext::MyProcSub();
@@ -586,20 +604,8 @@ R2C<T,D,C>::R2C (Box const& domain, Info const& info, bool openbc_half, int open
 
     auto const ncomp = m_info.batch_size;
 
-    Box rdomain = m_real_domain;
-#if (AMREX_SPACEDIM == 3)
-    if (m_openbc_half) {
-        AMREX_ALWAYS_ASSERT(!C && m_slab_decomp && !m_info.twod_mode);
-        AMREX_ALWAYS_ASSERT(m_openbc_extra >= 0 &&
-                            m_openbc_extra < m_real_domain.length(2)/2);
-        rdomain.growHi(2, -m_real_domain.length(2)/2 + m_openbc_extra);
-    }
-#else
-    AMREX_ALWAYS_ASSERT(!m_openbc_half);
-#endif
-
-    auto bax = amrex::decompose(rdomain, nprocs,
-                                {AMREX_D_DECL(false,!m_slab_decomp,rdomain.length(2)>1)}, true);
+    auto bax = amrex::decompose(m_real_domain, nprocs,
+                                {AMREX_D_DECL(false,!m_slab_decomp,m_real_domain.length(2)>1)}, true);
 
     DistributionMapping dmx = detail::make_iota_distromap(bax.size());
     m_rx.define(bax, dmx, ncomp, 0, MFInfo().SetAlloc(false));
@@ -615,8 +621,7 @@ R2C<T,D,C>::R2C (Box const& domain, Info const& info, bool openbc_half, int open
     }
 
     m_do_alld_fft = (ParallelDescriptor::NProcs() == 1) &&
-                    (! m_info.twod_mode) && (! m_info.oned_mode) &&
-                    (! m_openbc_half);
+                    (! m_info.twod_mode) && (! m_info.oned_mode);
 
     if (!m_do_alld_fft) // do a series of 1d or 2d ffts
     {
@@ -701,17 +706,10 @@ R2C<T,D,C>::R2C (Box const& domain, Info const& info, bool openbc_half, int open
         if (! m_cz.empty() ) {
             if (m_slab_decomp) {
                 // comm meta-data between xy and z phases
-                Box zbox = m_spectral_domain_z;
-                Box xbox = m_spectral_domain_x;
-                if (m_openbc_half) {
-                    // z is the unit-stride direction of zbox.
-                    zbox.growHi(0, -m_spectral_domain_z.length(0)/2 + m_openbc_extra);
-                    xbox.growHi(2, -m_spectral_domain_x.length(2)/2 + m_openbc_extra);
-                }
                 m_cmd_x2z = detail::make_transpose
-                    (m_nprocs_active, m_cz, zbox, m_cx, IntVect(0), m_dtos_x2z);
+                    (m_nprocs_active, m_cz, m_spectral_domain_z, m_cx, IntVect(0), m_dtos_x2z);
                 m_cmd_z2x = detail::make_transpose
-                    (m_nprocs_active, m_cx, xbox, m_cz, IntVect(0), m_dtos_z2x);
+                    (m_nprocs_active, m_cx, m_spectral_domain_x, m_cz, IntVect(0), m_dtos_z2x);
             } else {
                 // comm meta-data between y and z phases
                 m_cmd_y2z = detail::make_transpose
@@ -987,6 +985,11 @@ void R2C<T,D,C>::forward (MF const& inmf, int incomp)
         }
     }
 
+    if (m_openbc) {
+        forward_openbc();
+        return;
+    }
+
     if (m_do_alld_fft) {
         if constexpr (C) {
             m_fft_fwd_x.template compute_c2c<Direction::forward>();
@@ -1013,37 +1016,6 @@ void R2C<T,D,C>::forward (MF const& inmf, int incomp)
 #if (AMREX_SPACEDIM == 3)
     else if (                     m_cmd_x2z) {
         detail::transpose(m_cz, m_cx, *m_cmd_x2z, ncomp, m_dtos_x2z, m_info.comm_strategy, m_comm_active);
-        if (m_openbc_half) {
-            // Only the lower half and the extra planes are received. Note
-            // that z-direction's index is 0 because z is the unit-stride
-            // direction here.
-            int const nz = m_spectral_domain_z.length(0);
-            int const nh = nz/2;
-            int const nkeep = nh + m_openbc_extra;
-            if (m_openbc_mirror) {
-                // The planes above are the mirror image of those below the
-                // middle plane. Without extra planes, the middle plane is zero.
-                auto* fab = detail::get_fab(m_cz);
-                if (fab) {
-                    Box upper_half = fab->box();
-                    upper_half.setSmall(0, nkeep);
-                    auto const& a = fab->array();
-                    amrex::ParallelForOMP(upper_half, ncomp,
-                    [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
-                    {
-                        if (i == nh) {
-                            a(i,j,k,n) = T(0);
-                        } else {
-                            a(i,j,k,n) = a(nz-i,j,k,n);
-                        }
-                    });
-                }
-            } else {
-                Box upper_half = m_spectral_domain_z;
-                upper_half.growLo(0, -nkeep);
-                m_cz.setVal(0, upper_half, 0, ncomp);
-            }
-        }
     }
 #endif
     m_fft_fwd_z.template compute_c2c<Direction::forward>();
@@ -1159,6 +1131,12 @@ void R2C<T,D,C>::backward_doit (MF& outmf, IntVect const& ngout,
             this->backward_doit(tmp, ngout, period, 0);
             outmf.LocalCopy(tmp, 0, outcomp, ncomp, tmp.nGrowVect());
         }
+        return;
+    }
+
+    if (m_openbc) {
+        backward_openbc();
+        copy_from_m_rx(outmf, ngout, period, outcomp, rx_shift);
         return;
     }
 
@@ -1603,6 +1581,211 @@ R2C<T,D,C>::getSpectralDataLayout () const
     {
         return std::make_pair(m_cx.boxArray(), m_cx.DistributionMap());
     }
+}
+
+// Layout for OpenBCSolver. The right-hand side is zero outside the first
+// m_openbc_keep planes in y and z, so the FFT is done one dimension at a
+// time: x on the planes kept in y and z, y on those kept in z, then z.
+template <typename T, Direction D, bool C>
+void R2C<T,D,C>::init_openbc ()
+{
+#if (AMREX_SPACEDIM == 3)
+    if constexpr (C) {
+        amrex::Abort("FFT::R2C: OpenBC needs real data");
+    } else {
+        bool const twod = m_info.twod_mode;
+        AMREX_ALWAYS_ASSERT(!m_info.oned_mode);
+        for (int idim = 1; idim < AMREX_SPACEDIM; ++idim) {
+            AMREX_ALWAYS_ASSERT(m_openbc_keep[idim] >= 1 &&
+                                m_openbc_keep[idim] <= m_real_domain.length(idim));
+        }
+        AMREX_ALWAYS_ASSERT(!twod || m_openbc_keep[2] == m_real_domain.length(2));
+
+        int myproc = ParallelContext::MyProcSub();
+        int nprocs = std::min(ParallelContext::NProcsSub(), m_info.nprocs);
+        auto const ncomp = m_info.batch_size;
+
+        //
+        // make data containers: pencils, or slabs in z with twod_mode so
+        // that its transposes are local.
+        //
+
+        Box rdomain = m_real_domain;
+        rdomain.setBig(1, rdomain.smallEnd(1)+m_openbc_keep[1]-1);
+        rdomain.setBig(2, rdomain.smallEnd(2)+m_openbc_keep[2]-1);
+        auto bax = amrex::decompose(rdomain, nprocs,
+                                    {false, !twod && rdomain.length(1) > 1,
+                                     rdomain.length(2) > 1}, true);
+        DistributionMapping dmx = detail::make_iota_distromap(bax.size());
+        m_rx.define(bax, dmx, ncomp, 0, MFInfo().SetAlloc(false));
+
+        {
+            BoxList bl = bax.boxList();
+            for (auto & b : bl) {
+                b.shift(-m_real_domain.smallEnd());
+                b.setBig(0, m_spectral_domain_x.bigEnd(0));
+            }
+            BoxArray cbax(std::move(bl));
+            m_cx.define(cbax, dmx, ncomp, 0, MFInfo().SetAlloc(false));
+        }
+
+        Box ydomain = m_spectral_domain_y; // ordering is y,x,z
+        ydomain.setBig(2, m_openbc_keep[2]-1);
+        auto cbay = amrex::decompose(ydomain, nprocs,
+                                     {false, !twod, ydomain.length(2) > 1}, true);
+        DistributionMapping cdmy = (cbay.size() == dmx.size()) ? dmx
+            : detail::make_iota_distromap(cbay.size());
+        m_cy.define(cbay, cdmy, ncomp, 0, MFInfo().SetAlloc(false));
+
+        if (!twod) {
+            auto cbaz = amrex::decompose(m_spectral_domain_z, nprocs,
+                                         {false,true,true}, true);
+            DistributionMapping cdmz;
+            if (cbaz.size() == dmx.size()) {
+                cdmz = dmx;
+            } else if (cbaz.size() == cdmy.size()) {
+                cdmz = cdmy;
+            } else {
+                cdmz = detail::make_iota_distromap(cbaz.size());
+            }
+            m_cz.define(cbaz, cdmz, ncomp, 0, MFInfo().SetAlloc(false));
+        }
+
+        m_data_1 = detail::make_mfs_share(m_rx, m_cy);
+        m_data_2 = twod ? detail::make_mfs_share(m_cx, m_cx)
+            :             detail::make_mfs_share(m_cx, m_cz);
+
+        //
+        // make copiers
+        //
+
+        m_nprocs_active = detail::count_active_procs({&m_rx, &m_cx, &m_cy, &m_cz});
+
+        {
+            // Only the planes kept in y are received. y is the unit-stride
+            // direction of m_cy.
+            Box ybox = ydomain;
+            ybox.setBig(0, m_openbc_keep[1]-1);
+            m_cmd_x2y = detail::make_transpose
+                (m_nprocs_active, m_cy, ybox, m_cx, IntVect(0), m_dtos_x2y);
+            m_cmd_y2x = detail::make_transpose
+                (m_nprocs_active, m_cx, m_spectral_domain_x, m_cy, IntVect(0), m_dtos_y2x);
+        }
+        if (!twod) {
+            // Only the planes kept in z are received. z is the unit-stride
+            // direction of m_cz.
+            Box zbox = m_spectral_domain_z;
+            zbox.setBig(0, m_openbc_keep[2]-1);
+            m_cmd_y2z = detail::make_transpose
+                (m_nprocs_active, m_cz, zbox, m_cy, IntVect(0), m_dtos_y2z);
+            m_cmd_z2y = detail::make_transpose
+                (m_nprocs_active, m_cy, m_spectral_domain_y, m_cz, IntVect(0), m_dtos_z2y);
+        }
+
+        m_info.comm_strategy = detail::resolve_comm_strategy
+            (m_info.comm_strategy, std::max({detail::max_fab_bytes(m_cx),
+                                             detail::max_fab_bytes(m_cy),
+                                             detail::max_fab_bytes(m_cz)}),
+             detail::max_block_bytes({&m_cmd_x2y, &m_cmd_y2x, &m_cmd_y2z, &m_cmd_z2y}),
+             detail::transposes_dense({&m_cmd_x2y, &m_cmd_y2x, &m_cmd_y2z, &m_cmd_z2y}));
+        if (m_info.comm_strategy != CommStrategy::pointtopoint) {
+            m_comm_active = detail::make_active_comm(m_nprocs_active, m_owns_comm_active);
+        }
+
+        //
+        // make plans
+        //
+
+        if (myproc < m_rx.size())
+        {
+            Box const& box = m_rx.box(myproc);
+            auto* pr = m_rx[myproc].dataPtr();
+            auto* pc = (typename Plan<T>::VendorComplex *)m_cx[myproc].dataPtr();
+#ifdef AMREX_USE_SYCL
+            m_fft_fwd_x.template init_r2c<Direction::forward>(box, pr, pc, false, ncomp);
+            m_fft_bwd_x = m_fft_fwd_x;
+#else
+            if constexpr (D == Direction::both || D == Direction::forward) {
+                m_fft_fwd_x.template init_r2c<Direction::forward>(box, pr, pc, false, ncomp);
+            }
+            if constexpr (D == Direction::both || D == Direction::backward) {
+                m_fft_bwd_x.template init_r2c<Direction::backward>(box, pr, pc, false, ncomp);
+            }
+#endif
+        }
+        std::tie(m_fft_fwd_y, m_fft_bwd_y) = make_c2c_plans(m_cy,1);
+        if (!twod) {
+            std::tie(m_fft_fwd_z, m_fft_bwd_z) = make_c2c_plans(m_cz,1);
+        }
+    }
+#else
+    amrex::Abort("FFT::R2C: OpenBC layout is 3D only");
+#endif
+}
+
+template <typename T, Direction D, bool C>
+void R2C<T,D,C>::openbc_fill_upper (cMF& cmf, int nkeep)
+{
+    auto* fab = detail::get_fab(cmf);
+    if (!fab) { return; }
+
+    Box upper = fab->box();
+    int const nfull = upper.length(0);
+    if (nkeep >= nfull) { return; }
+    upper.setSmall(0, nkeep);
+
+    int const nh = nfull/2;
+    bool const mirror = m_openbc_mirror;
+    auto const& a = fab->array();
+    amrex::ParallelForOMP(upper, m_info.batch_size,
+    [=] AMREX_GPU_DEVICE (int i, int j, int k, int n)
+    {
+        // The mirror image of the planes below the middle plane, or zero.
+        // Without extra planes, the middle plane is zero in both cases.
+        if (mirror && i != nh) {
+            a(i,j,k,n) = a(nfull-i,j,k,n);
+        } else {
+            a(i,j,k,n) = T(0);
+        }
+    });
+}
+
+template <typename T, Direction D, bool C>
+void R2C<T,D,C>::forward_openbc ()
+{
+#if (AMREX_SPACEDIM == 3)
+    auto const ncomp = m_info.batch_size;
+
+    m_fft_fwd_x.template compute_r2c<Direction::forward>();
+
+    detail::transpose(m_cy, m_cx, *m_cmd_x2y, ncomp, m_dtos_x2y, m_info.comm_strategy, m_comm_active);
+    openbc_fill_upper(m_cy, m_openbc_keep[1]);
+    m_fft_fwd_y.template compute_c2c<Direction::forward>();
+
+    if (m_cmd_y2z) {
+        detail::transpose(m_cz, m_cy, *m_cmd_y2z, ncomp, m_dtos_y2z, m_info.comm_strategy, m_comm_active);
+        openbc_fill_upper(m_cz, m_openbc_keep[2]);
+        m_fft_fwd_z.template compute_c2c<Direction::forward>();
+    }
+#endif
+}
+
+template <typename T, Direction D, bool C>
+void R2C<T,D,C>::backward_openbc ()
+{
+#if (AMREX_SPACEDIM == 3)
+    auto const ncomp = m_info.batch_size;
+
+    if (m_cmd_z2y) {
+        m_fft_bwd_z.template compute_c2c<Direction::backward>();
+        detail::transpose(m_cy, m_cz, *m_cmd_z2y, ncomp, m_dtos_z2y, m_info.comm_strategy, m_comm_active);
+    }
+
+    m_fft_bwd_y.template compute_c2c<Direction::backward>();
+    detail::transpose(m_cx, m_cy, *m_cmd_y2x, ncomp, m_dtos_y2x, m_info.comm_strategy, m_comm_active);
+
+    m_fft_bwd_x.template compute_r2c<Direction::backward>();
+#endif
 }
 
 //! FFT between complex data.

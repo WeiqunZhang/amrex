@@ -121,6 +121,8 @@ private:
                                        IntVect const& nghost);
     static Box make_grown_domain (Box const& domain, IntVect const& padded_len,
                                   Info const& info);
+    static IntVect make_keep (Box const& grown_domain, IntVect const& padded_len,
+                              IntVect const& nghost, Info const& info);
 
     Box m_domain;
     Info m_info;
@@ -188,19 +190,39 @@ Box OpenBCSolver<T>::make_grown_domain (Box const& domain, IntVect const& padded
     return Box(domain.smallEnd(), domain.smallEnd()+len-IntVect(1), domain.ixType());
 }
 
+// Number of planes of real data the R2C keeps. In 3D, these are the lower
+// half in y and z, plus 2*nghost planes for the ghost cells, see solve().
+// A direction too short for that keeps all its planes, and so does z with
+// twod_mode. Zero in 2D, where the R2C is a general one.
+template <typename T>
+IntVect OpenBCSolver<T>::make_keep (Box const& grown_domain, IntVect const& padded_len,
+                                    IntVect const& nghost, Info const& info)
+{
+#if (AMREX_SPACEDIM == 3)
+    IntVect keep = grown_domain.length();
+    int ndims = info.twod_mode ? 2 : 3;
+    for (int idim = 1; idim < ndims; ++idim) {
+        if (2*nghost[idim] < padded_len[idim]) {
+            keep[idim] = padded_len[idim] + 2*nghost[idim];
+        }
+    }
+    return keep;
+#else
+    amrex::ignore_unused(grown_domain, padded_len, nghost, info);
+    return IntVect(0);
+#endif
+}
+
 template <typename T>
 OpenBCSolver<T>::OpenBCSolver (Box const& domain, Info const& info, IntVect const& nghost)
     : m_domain(domain),
       m_info(info),
       m_nghost(OpenBCSolver<T>::make_nghost(nghost, info)),
       m_padded_length(OpenBCSolver<T>::make_padded_length(domain, info, m_nghost)),
-      // In 3D, the R2C keeps the lower half in z only, plus 2*nghost planes
-      // for the ghost cells, see solve().
-      m_r2c(OpenBCSolver<T>::make_grown_domain(domain, m_padded_length, info),
-            m_info.setDomainStrategy(FFT::DomainStrategy::slab),
-            (AMREX_SPACEDIM == 3) && !info.twod_mode
-                && 2*m_nghost[AMREX_SPACEDIM-1] < m_padded_length[AMREX_SPACEDIM-1],
-            (AMREX_SPACEDIM == 3) && !info.twod_mode ? 2*m_nghost[AMREX_SPACEDIM-1] : 0)
+      m_r2c(OpenBCSolver<T>::make_grown_domain(domain, m_padded_length, info), m_info,
+            OpenBCSolver<T>::make_keep(
+                OpenBCSolver<T>::make_grown_domain(domain, m_padded_length, info),
+                m_padded_length, m_nghost, info))
 {
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_info.batch_size == 1,
         "FFT::OpenBCSolver does not support FFT::Info::batch_size > 1");
@@ -214,7 +236,11 @@ OpenBCSolver<T>::OpenBCSolver (Box const& domain, Info const& info, IntVect cons
         // the number of z points: a nodal z is decomposed by cells.
         int nprocs = m_r2c.getSpectralData().first->size();
         gdom.setBig(2, nprocs-1);
-        m_r2c_green = std::make_unique<R2C<T>>(gdom,m_info);
+        // The same layout as m_r2c in x and y. Its real data are a Green's
+        // function, so the planes not kept are the mirror image.
+        m_r2c_green.reset(new R2C<T>(gdom, m_info,
+                                     make_keep(gdom, m_padded_length, m_nghost, m_info)));
+        m_r2c_green->m_openbc_mirror = true;
         auto [sd, ord] = m_r2c_green->getSpectralData();
         m_G_fft = cMF(*sd, amrex::make_alias, 0, 1);
     } else
@@ -300,9 +326,9 @@ void OpenBCSolver<T>::setGreensFunction (F const& greens_function)
     if (m_info.twod_mode) {
         m_r2c_green->forward(m_r2c_green->m_rx);
     } else {
-        // In 3D, m_rx holds the lower half in z only. The upper half is its
-        // mirror image.
-        m_r2c.m_openbc_mirror = m_r2c.m_openbc_half;
+        // In 3D, m_rx holds the planes kept in y and z only. The others
+        // are their mirror image.
+        m_r2c.m_openbc_mirror = true;
         m_r2c.forward(m_r2c.m_rx);
         m_r2c.m_openbc_mirror = false;
     }
@@ -375,14 +401,18 @@ void OpenBCSolver<T>::solve (MF& phi, MF const& rho)
 {
     BL_PROFILE("OpenBCSolver::solve");
 
-    // In 3D, the R2C keeps the lower half in z plus 2*nghost planes. The
-    // right-hand side goes in shifted up by nghost, so that the solution
+    // In 3D, the R2C keeps the lower half in y and z plus 2*nghost planes.
+    // The right-hand side goes in shifted up by nghost, so that the solution
     // from nghost below the domain to nghost above it lies on those planes.
     // Ghost cells below the domain in the other directions are periodic
     // images.
     IntVect shift(0);
 #if (AMREX_SPACEDIM == 3)
-    if (m_r2c.m_openbc_half) { shift[2] = m_nghost[2]; }
+    for (int idim = 1; idim < (m_info.twod_mode ? 2 : 3); ++idim) {
+        if (m_r2c.m_openbc_keep[idim] < 2*m_padded_length[idim]) {
+            shift[idim] = m_nghost[idim];
+        }
+    }
 #endif
 
     auto& inmf = m_r2c.m_rx;
