@@ -141,7 +141,12 @@ Arena::streamOrderedFree (void* pt, gpuStream_t stream)
     amrex::ignore_unused(stream);
 
     if (!isStreamOrderedArena()) {
-        free(pt);
+        if (Gpu::inNoSyncRegion()) {
+            // Kernels that use the data may still be queued.
+            Gpu::freeAsync(this, pt);
+        } else {
+            free(pt);
+        }
     } else {
         amrex::Abort("Arena::streamOrderedFree: arena reports stream-ordered semantics "
                      "but does not override streamOrderedFree.");
