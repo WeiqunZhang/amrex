@@ -1,5 +1,6 @@
 
 #include <AMReX_CArena.H>
+#include <AMReX_BackgroundThread.H>
 #include <AMReX_BLassert.H>
 #include <AMReX_Gpu.H>
 #include <AMReX_ParallelReduce.H>
@@ -92,7 +93,9 @@ CArena::fill_on_free (void* p, std::size_t nbytes)
     if (!nan_on_free) { return; }
     // All-ones bytes read as NaN for float and double, -1 for signed
     // integers, and the largest value for unsigned integers.
-    if (isDeviceAccessible()) {
+    // A BackgroundThread (e.g., AsyncOut writing pinned FABs) has not set the
+    // GPU device, so it does not call the GPU runtime.
+    if (isDeviceAccessible() && !BackgroundThread::isWorkThread()) {
         // Wait in wait_for_fill, before the memory is handed out again.
 #if defined(AMREX_USE_SYCL)
         fill_stream.queue->memset(p, 0xFF, nbytes);
@@ -102,7 +105,7 @@ CArena::fill_on_free (void* p, std::size_t nbytes)
         AMREX_HIP_SAFE_CALL(hipMemsetAsync(p, 0xFF, nbytes, fill_stream));
 #endif
         m_fill_pending = true;
-    } else {
+    } else if (isHostAccessible()) {
         std::memset(p, 0xFF, nbytes);
     }
 }
@@ -177,8 +180,9 @@ CArena::alloc_protected (std::size_t nbytes)
     }
 #endif
 
-    // After the last point where carena_mutex may have been released,
-    // because other threads may have freed memory in the meantime.
+    // Before a free-list block is handed out: other threads may have freed
+    // memory while carena_mutex was released above. Later unlocks only lead
+    // to new system memory, which has no pending fill.
     wait_for_fill();
 
     void* vp = nullptr;

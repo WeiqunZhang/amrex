@@ -1216,7 +1216,9 @@ Memory
    integers as -1. This helps find code that uses memory after freeing it,
    for example a GPU kernel still running when a temporary it uses is
    destroyed. It is meant for debugging and makes runs slower. In CPU
-   builds it does not cover the main arena. It can also be turned on by
+   builds it does not cover the main arena. Freeing arena memory from a
+   GPU stream callback (e.g., a function passed to ``cudaLaunchHostFunc``)
+   is not supported with this option. It can also be turned on by
    setting the environment variable ``AMREX_ARENA_NAN_ON_FREE=1``; this
    runtime parameter, if given, takes precedence.
 
