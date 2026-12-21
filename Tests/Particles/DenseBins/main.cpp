@@ -40,6 +40,7 @@ void checkAnswer (const amrex::DenseBins<int>& bins)
             }
         }
     });
+    Gpu::streamSynchronize(); // before bins is freed
 #else
 #ifdef AMREX_USE_OMP
 #pragma omp parallel for
