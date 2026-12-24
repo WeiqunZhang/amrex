@@ -662,8 +662,8 @@ void eb_interp_centroid2facecent_x (Box const& ubx,
       {
           phi_x(i,j,k,n) = Real(0.5) * ( phi(i,j,k,n) + phi(i-1,j,k,n) );
       }
-      else if ( apx(i,j,k) == Real(1.) && (std::abs(ccent(i,j,k,1)-ccent(i-1,j,k,1)) < small_ctr) &&
-                                   (std::abs(ccent(i,j,k,2)-ccent(i-1,j,k,2)) < small_ctr) )
+      else if ( apx(i,j,k) == Real(1.) && (amrex::max(std::abs(ccent(i,j,k,1)),std::abs(ccent(i-1,j,k,1))) < small_ctr) &&
+                                   (amrex::max(std::abs(ccent(i,j,k,2)),std::abs(ccent(i-1,j,k,2))) < small_ctr) )
       {
           Real d0 = Real(0.5) + ccent(i  ,j,k,0);                               // distance in x-dir from centroid(i  ,j) to face(i,j)
           Real d1 = Real(0.5) - ccent(i-1,j,k,0);                               // distance in x-dir from centroid(i-1,j) to face(i,j)
@@ -716,6 +716,11 @@ void eb_interp_centroid2facecent_x (Box const& ubx,
               } else if (test_zero_jkalt > Real(0.)) {
                  jj = jalt;
                  kk = kalt;
+              } else { // no usable stencil: interpolate in x only
+                 Real d0 = Real(0.5) + ccent(i,j,k,0);
+                 Real d1 = Real(0.5) - ccent(i-1,j,k,0);
+                 phi_x(i,j,k,n) = (d1*phi(i,j,k,n) + d0*phi(i-1,j,k,n)) / (d0 + d1);
+                 return;
               }
           }
 
@@ -888,8 +893,8 @@ void eb_interp_centroid2facecent_y (Box const& vbx,
         {
             phi_y(i,j,k,n) = Real(0.5) * (phi(i,j  ,k,n) + phi(i,j-1,k,n));
         }
-        else if ( apy(i,j,k) == Real(1.) && (std::abs(ccent(i,j,k,0)-ccent(i,j-1,k,0)) < small_ctr) &&
-                                      (std::abs(ccent(i,j,k,2)-ccent(i,j-1,k,2)) < small_ctr) )
+        else if ( apy(i,j,k) == Real(1.) && (amrex::max(std::abs(ccent(i,j,k,0)),std::abs(ccent(i,j-1,k,0))) < small_ctr) &&
+                                      (amrex::max(std::abs(ccent(i,j,k,2)),std::abs(ccent(i,j-1,k,2))) < small_ctr) )
         {
             Real d0 = Real(0.5) + ccent(i,j  ,k,1);                                // distance in y-dir from centroid(i,j  ,k) to face(i,j,k)
             Real d1 = Real(0.5) - ccent(i,j-1,k,1);                                // distance in y-dir from centroid(i,j-1,k) to face(i,j,k)
@@ -943,6 +948,11 @@ void eb_interp_centroid2facecent_y (Box const& vbx,
               } else if (test_zero_ikalt > Real(0.)) {
                  ii = ialt;
                  kk = kalt;
+              } else { // no usable stencil: interpolate in y only
+                 Real d0 = Real(0.5) + ccent(i,j,k,1);
+                 Real d1 = Real(0.5) - ccent(i,j-1,k,1);
+                 phi_y(i,j,k,n) = (d1*phi(i,j,k,n) + d0*phi(i,j-1,k,n)) / (d0 + d1);
+                 return;
               }
           }
 
@@ -1111,8 +1121,8 @@ void eb_interp_centroid2facecent_z (Box const& wbx,
         {
             phi_z(i,j,k,n) = Real(0.5) * (phi(i,j,k,n) + phi(i,j,k-1,n));
         }
-        else if ( apz(i,j,k) == Real(1.) && (std::abs(ccent(i,j,k,0)-ccent(i,j,k-1,0)) < small_ctr) &&
-                                      (std::abs(ccent(i,j,k,1)-ccent(i,j,k-1,1)) < small_ctr) )
+        else if ( apz(i,j,k) == Real(1.) && (amrex::max(std::abs(ccent(i,j,k,0)),std::abs(ccent(i,j,k-1,0))) < small_ctr) &&
+                                      (amrex::max(std::abs(ccent(i,j,k,1)),std::abs(ccent(i,j,k-1,1))) < small_ctr) )
         {
             Real d0 = Real(0.5) + ccent(i,j,k  ,2);                                // distance in z-dir from centroid(i,j,k  ) to face(i,j,k)
             Real d1 = Real(0.5) - ccent(i,j,k-1,2);                                // distance in z-dir from centroid(i,j,k-1) to face(i,j,k)
@@ -1165,6 +1175,11 @@ void eb_interp_centroid2facecent_z (Box const& wbx,
               } else if (test_zero_ijalt > Real(0.)) {
                  ii = ialt;
                  jj = jalt;
+              } else { // no usable stencil: interpolate in z only
+                 Real d0 = Real(0.5) + ccent(i,j,k,2);
+                 Real d1 = Real(0.5) - ccent(i,j,k-1,2);
+                 phi_z(i,j,k,n) = (d1*phi(i,j,k,n) + d0*phi(i,j,k-1,n)) / (d0 + d1);
+                 return;
               }
           }
 
