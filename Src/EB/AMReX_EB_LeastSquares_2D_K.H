@@ -3,6 +3,8 @@
 #include <AMReX_Config.H>
 #include <AMReX_EBCellFlag.H>
 
+#include <type_traits>
+
 namespace amrex {
 
 // This is the 2D version (i.e. for 6x6 (A^T A) matrix)
@@ -10,6 +12,9 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void decomp_chol_np6(Array2D<Real,0,5,0,5>& aa)
 {
     int neq = 6;
+
+    // The pivot of a linearly dependent column is roundoff of either sign.
+    constexpr Real tol = std::is_same_v<Real,double> ? Real(1.e-10) : Real(1.e-4);
 
     Real p[6];
     Real sum1;
@@ -30,7 +35,7 @@ void decomp_chol_np6(Array2D<Real,0,5,0,5>& aa)
 
             if (ii == jj)
             {
-                 if (sum1 <= 0.)
+                 if (sum1 <= tol*aa(ii,ii))
                  {
                      p[ii] = 0.0;
                      ising = 1;
