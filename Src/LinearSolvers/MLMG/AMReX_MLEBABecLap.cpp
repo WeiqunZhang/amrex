@@ -1337,6 +1337,8 @@ MLEBABecLap::applyBC (int amrlev, int mglev, MultiFab& in, BCMode bc_mode, State
     const auto& maskvals = m_maskvals[amrlev][mglev];
     const auto& bcondloc = *m_bcondloc[amrlev][mglev];
 
+    const bool treat_phi_as_on_centroid = (m_phi_loc == Location::CellCentroid) && (mglev == 0);
+
     const auto& ccmask = m_cc_mask[amrlev][mglev];
 
     const auto *factory = dynamic_cast<EBFArrayBoxFactory const*>(m_factory[amrlev][mglev].get());
@@ -1373,7 +1375,14 @@ MLEBABecLap::applyBC (int amrlev, int mglev, MultiFab& in, BCMode bc_mode, State
         const int local_index = mfi.LocalIndex();
         amrex::ignore_unused(local_index);
 
-        auto fabtyp = (flags) ? (*flags)[mfi].getType(vbx) : FabType::regular;
+        // With phi on centroids, a regular cell next to a cut cell needs the corners.
+        auto fabtyp = FabType::regular;
+        if (flags) {
+            auto const& flagfab = (*flags)[mfi];
+            fabtyp = (treat_phi_as_on_centroid)
+                ? flagfab.getType(amrex::grow(vbx,1) & flagfab.box())
+                : flagfab.getType(vbx);
+        }
         if (fabtyp != FabType::covered)
         {
             const auto & bdlv = bcondloc.bndryLocs(mfi);

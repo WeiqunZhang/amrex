@@ -3,6 +3,8 @@
 #include <AMReX_Config.H>
 #include <AMReX_EBCellFlag.H>
 
+#include <type_traits>
+
 namespace amrex {
 
 // This is the 2D version (i.e. for 6x6 (A^T A) matrix)
@@ -10,6 +12,9 @@ AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void decomp_chol_np6(Array2D<Real,0,5,0,5>& aa)
 {
     int neq = 6;
+
+    // The pivot of a linearly dependent column is roundoff of either sign.
+    constexpr Real tol = std::is_same_v<Real,double> ? Real(1.e-10) : Real(1.e-4);
 
     Real p[6];
     Real sum1;
@@ -30,7 +35,7 @@ void decomp_chol_np6(Array2D<Real,0,5,0,5>& aa)
 
             if (ii == jj)
             {
-                 if (sum1 <= 0.)
+                 if (sum1 <= tol*aa(ii,ii))
                  {
                      p[ii] = 0.0;
                      ising = 1;
@@ -242,6 +247,19 @@ void  cholsol_for_eb(Array2D<Real,0,17,0,5>& Amatrix, Array1D<Real,0,5>& b)
     }
 }
 
+// Is (ii,jj,kk) connected to either of the two cells that share the face of (i,j,k)
+// in direction dir? This keeps out cells on the other side of a thin wall.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+bool ls_connected_to_face (int dir, int i, int j, int k, int ii, int jj, int kk,
+                           Array4<EBCellFlag const> const& flag) noexcept
+{
+    const int di = ii-i, dj = jj-j, dk = kk-k;
+    const int ei = (dir == 0), ej = (dir == 1), ek = (dir == 2);
+    const int dn = ei*di + ej*dj + ek*dk; // -2 to 1
+    return (dn >= -1 && flag(i,j,k).isConnected(di,dj,dk))
+        || (dn <=  0 && flag(i-ei,j-ej,k-ek).isConnected(di+ei,dj+ej,dk+ek));
+}
+
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Real grad_x_of_phi_on_centroids(int i,int j,int k,int n,
                                 Array4<Real const> const& phi,
@@ -269,7 +287,8 @@ Real grad_x_of_phi_on_centroids(int i,int j,int k,int n,
     for (int ii = i-1; ii <= i; ii++) { // Normal to face
         for (int jj = j-1; jj <= j+1; jj++)  // Tangential to face
         {
-            if (!flag(ii,jj,k).isCovered())
+            if (!flag(ii,jj,k).isCovered() &&
+                ls_connected_to_face(0,i,j,k,ii,jj,k,flag))
             {
                 int a_ind  = (jj-(j-1)) + 3*(ii-(i-1));
 
@@ -354,7 +373,8 @@ Real grad_y_of_phi_on_centroids(int i,int j,int k,int n,
     for (int jj = j-1; jj <= j; jj++) { // Normal to face
         for (int ii = i-1; ii <= i+1; ii++)  // Tangential to face
         {
-            if (!flag(ii,jj,k).isCovered())
+            if (!flag(ii,jj,k).isCovered() &&
+                ls_connected_to_face(1,i,j,k,ii,jj,k,flag))
             {
                 int a_ind  = (ii-(i-1)) + 3*(jj-(j-1));
 
@@ -517,8 +537,10 @@ Real grad_x_of_phi_on_centroids_extdir(int i,int j,int k,int n,
         }
     }
 
-    const int im = (i > domhi_x) ? 2 : 1;
-    const int ip = 2 - im;
+    // Use the two cells of the face, plus a third one only at a domain face. The
+    // boxes on both sides of a face then use the same stencil.
+    const int im = (on_x_face && i > domhi_x) ? 2 : 1;
+    const int ip = (on_x_face && i <= domlo_x) ? 1 : 0;
 
     // Columns: [e x y x*x x*y y*y]
     for (int ii = i-im; ii <= i+ip; ii++) { // Normal to face
@@ -538,7 +560,8 @@ Real grad_x_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                continue;
             }
 
-            if (!flag(ii,jj,k).isCovered())
+            if (!flag(ii,jj,k).isCovered() &&
+                ls_connected_to_face(0,i,j,k,ii,jj,k,flag))
             {
 
                 int a_ind  = (jj-(j-1)) + 3*(ii-(i-im));
@@ -577,8 +600,8 @@ Real grad_x_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                 // Add in information about the location of the EB. Exclude
                 // EBs that are outside the domain.
                 if (flag(ii,jj,k).isSingleValued() &&
-                    domlo_x <= ii && ii <= domhi_x &&
-                    domlo_y <= jj && jj <= domhi_y)
+                    (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                    (!on_y_face || (domlo_y <= jj && jj <= domhi_y)))
                 {
                     int a_ind_eb  = a_ind + 9;
                     AMREX_ASSERT(9<= a_ind_eb && a_ind_eb <= 17);
@@ -654,8 +677,10 @@ Real grad_y_of_phi_on_centroids_extdir(int i,int j,int k,int n,
         }
     }
 
-    const int jm = (j > domhi_y) ? 2 : 1;
-    const int jp = 2 - jm;
+    // Use the two cells of the face, plus a third one only at a domain face. The
+    // boxes on both sides of a face then use the same stencil.
+    const int jm = (on_y_face && j > domhi_y) ? 2 : 1;
+    const int jp = (on_y_face && j <= domlo_y) ? 1 : 0;
 
     // Columns: [e x y x*x x*y y*y]
     for (int jj = j-jm; jj <= j+jp; jj++) { // Normal to face
@@ -674,7 +699,8 @@ Real grad_y_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                 continue;
             }
 
-            if (!flag(ii,jj,k).isCovered())
+            if (!flag(ii,jj,k).isCovered() &&
+                ls_connected_to_face(1,i,j,k,ii,jj,k,flag))
             {
                 int a_ind  = (ii-(i-1)) + 3*(jj-(j-jm));
                 AMREX_ASSERT(0<= a_ind && a_ind <= 8);
@@ -708,8 +734,8 @@ Real grad_y_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                 Amatrix(a_ind,5) = Amatrix(a_ind,2) * Amatrix(a_ind,2);
 
                 if (flag(ii,jj,k).isSingleValued() &&
-                    domlo_x <= ii && ii <= domhi_x &&
-                    domlo_y <= jj && jj <= domhi_y)
+                    (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                    (!on_y_face || (domlo_y <= jj && jj <= domhi_y)))
                 {
 
                     int a_ind_eb  = a_ind + 9;
@@ -839,7 +865,7 @@ Real grad_eb_of_phi_on_centroids_extdir(int i,int j,int k,int n,
 
                 // Include information from the EB unless it is outside the domain
                 if (flag(i,j,k).isConnected((ii-i),(jj-j),0) && flag(ii,jj,k).isSingleValued() &&
-                    domlo_x <= ii && ii <= domhi_x && domlo_y <= jj && jj <= domhi_y)
+                    (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) && (!on_y_face || (domlo_y <= jj && jj <= domhi_y)))
                 {
                     Amatrix(a_ind+9,0) = 1.0;
                     Amatrix(a_ind+9,1) = x_off + bcent(ii,jj,k,0) - bcent(i,j,k,0);
