@@ -48,6 +48,9 @@ MLTensorOpT<MF>::define (const Vector<Geometry>& a_geom,
 {
     BL_PROFILE("MLTensorOp::define()");
 
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!a_info.hasHiddenDimension(),
+                                     "MLTensorOp does not support a hidden direction");
+
     MLABecLaplacianT<MF>::define(a_geom, a_grids, a_dmap, a_info, a_factory,
                             AMREX_SPACEDIM);
 
@@ -84,6 +87,9 @@ MLTensorOpT<MF>::define (const Vector<Geometry>& a_geom,
                     const Vector<FabFactory<FAB> const*>& a_factory)
 {
     BL_PROFILE("MLTensorOp::define(oveset)");
+
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!a_info.hasHiddenDimension(),
+                                     "MLTensorOp does not support a hidden direction");
 
     MLABecLaplacianT<MF>::define(a_geom, a_grids, a_dmap, a_overset_mask, a_info,
                             a_factory, AMREX_SPACEDIM);
