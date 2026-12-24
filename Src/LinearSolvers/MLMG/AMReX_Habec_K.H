@@ -4,6 +4,7 @@
 
 #include <AMReX_LO_BCTYPES.H>
 #include <AMReX_LOUtil_K.H>
+#include <AMReX_MLLinOp_K.H>
 #include <AMReX_FArrayBox.H>
 #include <AMReX_IArrayBox.H>
 #include <AMReX_BaseFabUtility.H>
@@ -88,10 +89,10 @@ namespace amrex::detail {
 #if defined(AMREX_USE_EB) && (AMREX_SPACEDIM > 1)
     // Subtracts f*fb from the entry of cell iv+o in the 3^D EB stencil of cell iv.
     // A cell off the grids is replaced by its ghost fill in MLEBABecLap::applyBC
-    // (homogeneous); a cell that fill leaves unset is dropped.
+    // (homogeneous). Returns false if no inner cell of iv+o is on the grids.
     template <typename AlgInt>
     AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-    void habec_eb_sub (Real* sten, IntVect const& iv, IntVect const& o, Real f, Real fb,
+    bool habec_eb_sub_face (Real* sten, IntVect const& iv, IntVect const& o, Real f, Real fb,
                        Box const& vbx, Array4<AlgInt const> const& cell_id,
                        GpuArray<Array4<Real const>,AMREX_SPACEDIM> const& ap,
                        GpuArray<int,AMREX_SPACEDIM*2> const& bctype,
@@ -101,7 +102,7 @@ namespace amrex::detail {
         IntVect const g = iv + o;
         if (cell_id(g) >= 0) {
             sten[AMREX_D_TERM((o[0]+1), +3*(o[1]+1), +9*(o[2]+1))] -= f*fb;
-            return;
+            return true;
         }
         // g has no row, so it is taken as off the grids. A cell of a fully covered
         // box also has no row, but the EB stencil reaches one only from a multi-cut
@@ -152,6 +153,65 @@ namespace amrex::detail {
             IntVect t = o;
             t[fd] -= m*o[fd];
             sten[AMREX_D_TERM((t[0]+1), +3*(t[1]+1), +9*(t[2]+1))] -= f*(fb*c[m]);
+        }
+        return fd >= 0;
+    }
+
+    // habec_eb_sub_face for any cell. A cell without inner cells on the grids is
+    // replaced by its fill in MLEBABecLap::applyEdgeBC.
+    template <typename AlgInt>
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    void habec_eb_sub (Real* sten, IntVect const& iv, IntVect const& o, Real f, Real fb,
+                       Box const& vbx, Array4<AlgInt const> const& cell_id,
+                       GpuArray<Array4<Real const>,AMREX_SPACEDIM> const& ap,
+                       GpuArray<int,AMREX_SPACEDIM*2> const& bctype,
+                       GpuArray<Real,AMREX_SPACEDIM*2> const& bcl,
+                       GpuArray<Real,AMREX_SPACEDIM> const& dx, int bho)
+    {
+        if (habec_eb_sub_face(sten, iv, o, f, fb, vbx, cell_id, ap, bctype, bcl, dx, bho)) {
+            return;
+        }
+        GpuArray<int,AMREX_SPACEDIM> bct{};
+        GpuArray<Real,AMREX_SPACEDIM> loc{};
+        IntVect ob(0); // the faces of the grids that iv+o is outside of
+        int nb = 0;
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            if (o[d] == 0) { continue; }
+            Orientation const face(d, (o[d] < 0) ? Orientation::low : Orientation::high);
+            bct[d] = bctype[face];
+            loc[d] = bcl[face]/dx[d];
+            if (cell_id(iv+o[d]*IntVect::TheDimensionVector(d)) < 0) {
+                ob[d] = o[d];
+                ++nb;
+            }
+        }
+        if (nb < 2) { return; }
+        IntVect const len = vbx.length();
+        auto on_grids = [&] (IntVect const& q) { return cell_id(q) >= 0; };
+        GpuArray<Real,AMREX_SPACEDIM> w, wb;
+        GpuArray<bool,AMREX_SPACEDIM> extrap;
+        mlebabeclap_edge_weights(iv+o, ob, len, on_grids, ap, bct, loc, w, wb, extrap);
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            if (w[d] == Real(0.0)) { continue; }
+            IntVect oe = o;
+            oe[d] = 0;
+#if (AMREX_SPACEDIM == 3)
+            if (nb == 3) {
+                IntVect obe = ob;
+                obe[d] = 0;
+                GpuArray<Real,AMREX_SPACEDIM> we, wbe;
+                mlebabeclap_edge_weights(iv+oe, obe, len, on_grids, ap, bct, loc, we, wbe, extrap);
+                for (int e = 0; e < AMREX_SPACEDIM; ++e) {
+                    if (we[e] == Real(0.0)) { continue; }
+                    IntVect of = oe;
+                    of[e] = 0;
+                    habec_eb_sub_face(sten, iv, of, f*w[d]*we[e], fb, vbx, cell_id, ap,
+                                      bctype, bcl, dx, bho);
+                }
+                continue;
+            }
+#endif
+            habec_eb_sub_face(sten, iv, oe, f*w[d], fb, vbx, cell_id, ap, bctype, bcl, dx, bho);
         }
     }
 #endif

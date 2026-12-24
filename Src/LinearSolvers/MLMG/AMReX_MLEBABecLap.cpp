@@ -108,6 +108,8 @@ MLEBABecLap::define_ab_coeffs ()
     m_eb_b_coeffs.resize(m_num_amr_levels);
     m_eb_neumann_flux.resize(m_num_amr_levels);
     m_eb_bc_tags.resize(m_num_amr_levels);
+    m_eb_edge_tags.clear();
+    m_eb_edge_tags.resize(m_num_amr_levels);
     for (int amrlev = 0; amrlev < m_num_amr_levels; ++amrlev)
     {
         m_a_coeffs[amrlev].resize(m_num_mg_levels[amrlev]);
@@ -115,6 +117,7 @@ MLEBABecLap::define_ab_coeffs ()
         m_cc_mask[amrlev].resize(m_num_mg_levels[amrlev]);
         m_eb_b_coeffs[amrlev].resize(m_num_mg_levels[amrlev]);
         m_eb_bc_tags[amrlev].resize(m_num_mg_levels[amrlev]);
+        m_eb_edge_tags[amrlev].resize(m_num_mg_levels[amrlev]);
         for (int mglev = 0; mglev < m_num_mg_levels[amrlev]; ++mglev)
         {
             m_a_coeffs[amrlev][mglev].define(m_grids[amrlev][mglev],
@@ -986,6 +989,7 @@ MLEBABecLap::prepareForSolve ()
     for (int amrlev = 0; amrlev < m_num_amr_levels; ++amrlev) {
         for (int mglev = 0; mglev < m_num_mg_levels[amrlev]; ++mglev) {
             m_eb_bc_tags[amrlev][mglev].undefine();
+            m_eb_edge_tags[amrlev][mglev].defined = false;
         }
     }
 
@@ -1557,7 +1561,7 @@ MLEBABecLap::applyBC (int amrlev, int mglev, MultiFab& in, BCMode bc_mode, State
 #endif
 
 #ifdef AMREX_USE_GPU
-    if (!run_on_gpu) { return; }
+    if (run_on_gpu) {
     if (!m_eb_bc_tags[amrlev][mglev].is_defined()) {
         // Cache the ebtags for next time
         m_eb_bc_tags[amrlev][mglev].define(ebtags);
@@ -1617,7 +1621,116 @@ MLEBABecLap::applyBC (int amrlev, int mglev, MultiFab& in, BCMode bc_mode, State
             }
         }
     );
+    }  // end of if (run_on_gpu)
 #endif
+
+    if (isEBDirichlet()) { applyEdgeBC(amrlev, mglev, in, bc_mode, bndry); }
+}
+
+void
+MLEBABecLap::applyEdgeBC (int amrlev, int mglev, MultiFab& in, BCMode bc_mode,
+                          const MLMGBndry* bndry) const
+{
+    const auto *factory = dynamic_cast<EBFArrayBoxFactory const*>(m_factory[amrlev][mglev].get());
+    if (!factory) { return; }
+
+    const int ncomp = getNComp();
+    auto& tags = m_eb_edge_tags[amrlev][mglev];
+    if (!tags.defined) {
+        tags.host.clear();
+        auto const& flags = factory->getMultiEBCellFlagFab();
+        auto const& area = factory->getAreaFrac();
+        auto const& bcondloc = *m_bcondloc[amrlev][mglev];
+        auto const& geom = m_geom[amrlev][mglev];
+        auto const& ba = m_grids[amrlev][mglev];
+        auto const pshifts = geom.periodicity().shiftIntVect();
+        // Is every cell on the grids, i.e., filled by FillBoundary?
+        auto on_grids = [&] (Box const& b) {
+            Long npts = 0;
+            for (auto const& s : pshifts) {
+                for (auto const& is : ba.intersections(amrex::shift(b,s))) {
+                    npts += is.second.numPts();
+                }
+            }
+            return npts == b.numPts();
+        };
+        for (MFIter mfi(in, MFItInfo().DisableDeviceSync()); mfi.isValid(); ++mfi) {
+            Box const& vbx = mfi.validbox();
+            if (flags[mfi].getType(vbx) != FabType::singlevalued) { continue; }
+            amrex::LoopOnCpu(Box(IntVect(-1),IntVect(1)), [&] (int io, int jo, int ko)
+            {
+                amrex::ignore_unused(ko);
+                IntVect const o(AMREX_D_DECL(io,jo,ko));
+                if (AMREX_D_TERM(std::abs(io),+std::abs(jo),+std::abs(ko)) < 2) { return; }
+                Box inner = vbx;
+                for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                    if (o[d] < 0) { inner.setBig(d, vbx.smallEnd(d)); }
+                    if (o[d] > 0) { inner.setSmall(d, vbx.bigEnd(d)); }
+                }
+                // Only the cells in inner use the ghost cells in bx
+                Box const bx = amrex::shift(inner, o);
+                if (flags[mfi].getNumCutCells(inner) == 0 || on_grids(bx)) { return; }
+                for (int n = 0; n < ncomp; ++n) {
+                    MLEBABecLapEdgeTag tag;
+                    tag.mask = m_cc_mask[amrlev][mglev].const_array(mfi);
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        Orientation const face(d, (o[d] < 0) ? Orientation::low : Orientation::high);
+                        tag.area[d] = area[d]->const_array(mfi);
+                        tag.bct[d] = bcondloc.bndryConds(mfi)[n][face];
+                        tag.bcl[d] = bcondloc.bndryLocs(mfi)[n][face] * geom.InvCellSize(d);
+                    }
+                    tag.bx = bx;
+                    tag.o = o;
+                    tag.len = vbx.length();
+                    tag.comp = n;
+                    tag.local_index = mfi.LocalIndex();
+                    tags.host.push_back(tag);
+                }
+            });
+        }
+#ifdef AMREX_USE_GPU
+        tags.device.define(tags.host);
+#endif
+        tags.defined = true;
+    }
+    if (tags.host.empty()) { return; }
+
+    Array<MultiArray4<Real const>,2*AMREX_SPACEDIM> bvma;
+    bool const inhomog = (bc_mode == BCMode::Inhomogeneous) && (bndry != nullptr);
+    if (inhomog) {
+        for (OrientationIter oit; oit; ++oit) {
+            bvma[oit()] = bndry->bndryValues(oit()).const_arrays();
+        }
+    }
+    auto const& ma = in.arrays();
+
+    auto fill = [=] AMREX_GPU_HOST_DEVICE (int i, int j, int k, MLEBABecLapEdgeTag const& tag) noexcept
+    {
+        amrex::ignore_unused(k);
+        GpuArray<Array4<Real const>,AMREX_SPACEDIM> bv;
+        if (inhomog) {
+            for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                bv[d] = bvma[(tag.o[d] > 0) ? d+AMREX_SPACEDIM : d][tag.local_index];
+            }
+        }
+        mlebabeclap_fill_edge(IntVect(AMREX_D_DECL(i,j,k)), tag.o, tag.len, ma[tag.local_index],
+                              tag.mask, tag.area, tag.bct, tag.bcl, bv, tag.comp);
+    };
+
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion()) {
+        amrex::ParallelFor(tags.device,
+        [=] AMREX_GPU_DEVICE (int i, int j, int k, MLEBABecLapEdgeTag const& tag) noexcept
+        {
+            fill(i,j,k,tag);
+        });
+    } else
+#endif
+    {
+        for (auto const& tag : tags.host) {
+            amrex::LoopOnCpu(tag.bx, [&] (int i, int j, int k) { fill(i,j,k,tag); });
+        }
+    }
 }
 
 void
