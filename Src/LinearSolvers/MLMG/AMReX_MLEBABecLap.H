@@ -289,6 +289,10 @@ public:
     //! Access the `b` coefficients for (\p amrlev,\p mglev).
     Array<MultiFab const*,AMREX_SPACEDIM> getBCoeffs (int amrlev, int mglev) const final
         { return amrex::GetArrOfConstPtrs(m_b_coeffs[amrlev][mglev]); }
+    //! In cut cells, `b` is weighted as the domain face flux in the operator,
+    //! and corrected for the ghost cells in the EB Dirichlet stencil.
+    Array<MultiFab const*,AMREX_SPACEDIM>
+    getDomainBCBCoeffs (int amrlev, Array<MultiFab,AMREX_SPACEDIM>& tmp) const final;
 
     std::unique_ptr<MLLinOp> makeNLinOp (int /*grid_size*/) const final {
         amrex::Abort("MLABecLaplacian::makeNLinOp: Not implemented");
@@ -400,6 +404,8 @@ public: // for cuda
     //! Store b_EB * dphidn; \p beta, or \p beta_vals (one per component, device memory) if it is null.
     void setEBNeumannImpl (int amrlev, const MultiFab& dphidn, const MultiFab* beta,
                            Real const* beta_vals);
+    //! Add the effect of inhomogeneous Neumann and Robin domain BCs on the EB Dirichlet flux.
+    void addDomainBCToEBFlux (int amrlev, MultiFab& flux, const MultiFab& sol) const;
 protected:
 
     //! Average coefficients down across all AMR and MG levels.

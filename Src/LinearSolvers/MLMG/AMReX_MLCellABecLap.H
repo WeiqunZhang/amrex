@@ -117,6 +117,14 @@ public:
     virtual MF const* getACoeffs (int amrlev, int mglev) const = 0;
     //! Face-centered `b` coefficients for AMR level \p amrlev and MG level \p mglev.
     virtual Array<MF const*,AMREX_SPACEDIM> getBCoeffs (int amrlev, int mglev) const = 0;
+    //! `b` coefficients for the inhomogeneous Neumann and Robin terms on MG
+    //! level 0. Only the domain faces are used. \p tmp holds the data if they
+    //! differ from getBCoeffs().
+    virtual Array<MF const*,AMREX_SPACEDIM>
+    getDomainBCBCoeffs (int amrlev, Array<MF,AMREX_SPACEDIM>& tmp) const {
+        amrex::ignore_unused(tmp);
+        return getBCoeffs(amrlev, 0);
+    }
 
     //! Apply stored Neumann data to the RHS \p rhs on AMR level \p amrlev.
     void applyInhomogNeumannTerm (int amrlev, MF& rhs) const override;
@@ -416,7 +424,8 @@ MLCellABecLapT<MF>::applyInhomogNeumannTerm (int amrlev, MF& rhs) const
     const Box& domain = this->m_geom[amrlev][mglev].Domain();
 
     const RT beta = getBScalar();
-    Array<MF const*, AMREX_SPACEDIM> const& bcoef = getBCoeffs(amrlev,mglev);
+    Array<MF, AMREX_SPACEDIM> bcoef_tmp;
+    Array<MF const*, AMREX_SPACEDIM> const& bcoef = getDomainBCBCoeffs(amrlev, bcoef_tmp);
     FAB foo(Box(IntVect(0),IntVect(1)));
     bool has_bcoef = (bcoef[0] != nullptr);
 

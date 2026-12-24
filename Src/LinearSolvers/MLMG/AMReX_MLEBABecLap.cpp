@@ -829,6 +829,112 @@ MLEBABecLap::applyInhomogNeumannTerm (int amrlev, MultiFab& rhs) const
     }
 }
 
+// The inhomogeneous Neumann and Robin terms replace the flux that the
+// homogeneous Neumann ghost cells do not give, so in cut cells they need the
+// area fraction over volume fraction of the operator. With Dirichlet on the EB,
+// the wall gradient may use the same ghost cells. The ghost value it needs
+// differs by d, where b*d is the missing flux, so this goes into b too. We use
+// the d of cell (i,j,k) for all these ghost cells, exact for linear solutions.
+Array<MultiFab const*,AMREX_SPACEDIM>
+MLEBABecLap::getDomainBCBCoeffs (int amrlev, Array<MultiFab,AMREX_SPACEDIM>& tmp) const
+{
+    const int mglev = 0;
+    auto r = getBCoeffs(amrlev, mglev);
+
+    const auto *factory = dynamic_cast<EBFArrayBoxFactory const*>(m_factory[amrlev][mglev].get());
+    if (factory == nullptr || factory->isAllRegular()) { return r; }
+
+    const int ncomp = getNComp();
+    const Geometry& geom = m_geom[amrlev][mglev];
+    const Box& domain = geom.Domain();
+    const auto dxinv = geom.InvCellSizeArray();
+
+    const FabArray<EBCellFlagFab>& flags = factory->getMultiEBCellFlagFab();
+    const MultiFab& vfrac = factory->getVolFrac();
+    auto area = factory->getAreaFrac();
+    const MultiCutFab& barea = factory->getBndryArea();
+    const MultiCutFab& bcent = factory->getBndryCent();
+
+    const bool fix_eb_stencil = isEBDirichlet() && m_phi_loc == Location::CellCenter;
+
+    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+        if (geom.isPeriodic(idim)) { continue; }
+        tmp[idim].define(r[idim]->boxArray(), r[idim]->DistributionMap(), ncomp, 0,
+                         MFInfo().SetArena(The_Async_Arena()));
+        MultiFab const& bcoef = *r[idim];
+        r[idim] = &tmp[idim];
+
+        MFItInfo mfi_info;
+        if (Gpu::notInLaunchRegion()) { mfi_info.SetDynamic(true); }
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+        for (MFIter mfi(vfrac, mfi_info); mfi.isValid(); ++mfi)
+        {
+            const Box& vbx = mfi.validbox();
+            const bool is_cut = flags[mfi].getType(vbx) == FabType::singlevalued;
+            Array4<Real> const& bout = tmp[idim].array(mfi);
+            Array4<Real const> const& bin = bcoef.const_array(mfi);
+            for (int side = 0; side < 2; ++side) {
+                const Orientation ori(idim, static_cast<Orientation::Side>(side));
+                if (domain.contains(amrex::adjCell(vbx, ori))) { continue; }
+                const Box& fbx = amrex::bdryNode(vbx, ori);
+                if (!is_cut) {
+                    AMREX_HOST_DEVICE_PARALLEL_FOR_4D ( fbx, ncomp, i, j, k, n,
+                    {
+                        bout(i,j,k,n) = bin(i,j,k,n);
+                    });
+                    continue;
+                }
+
+                Array4<EBCellFlag const> const& flag = flags.const_array(mfi);
+                Array4<Real const> const& vfrc = vfrac.const_array(mfi);
+                Array4<Real const> const& ap = area[idim]->const_array(mfi);
+                AMREX_D_TERM(Array4<Real const> const& apx = area[0]->const_array(mfi);,
+                             Array4<Real const> const& apy = area[1]->const_array(mfi);,
+                             Array4<Real const> const& apz = area[2]->const_array(mfi););
+                Array4<Real const> const& ba = barea.const_array(mfi);
+                Array4<Real const> const& bc = bcent.const_array(mfi);
+                Array4<Real const> const& beb = fix_eb_stencil
+                    ? m_eb_b_coeffs[amrlev][mglev]->const_array(mfi) : Array4<Real const>{};
+                // Robin BC has one component only
+                const bool is_robin = LinOpBCType::Robin ==
+                    (ori.isLow() ? m_lobc_orig[0][idim] : m_hibc_orig[0][idim]);
+                Array4<Real const> const& rbc = is_robin
+                    ? m_robin_bcval[amrlev]->const_array(mfi) : Array4<Real const>{};
+                const Real dxi = dxinv[idim];
+                // from the face to the cell inside, and to the ghost cell
+                const Dim3 off = (IntVect::TheDimensionVector(idim)*(-side)).dim3();
+                const Dim3 goff = (IntVect::TheDimensionVector(idim)*(side-1)).dim3();
+                AMREX_HOST_DEVICE_PARALLEL_FOR_4D ( fbx, ncomp, i, j, k, n,
+                {
+                    const int ic = i+off.x;
+                    const int jc = j+off.y;
+                    const int kc = k+off.z;
+                    Real b = bin(i,j,k,n);
+                    if (flag(ic,jc,kc).isSingleValued()) {
+                        Real geb = Real(0.0);
+                        if (beb) {
+                            Real omb = rbc ? mlebabeclap_robin_one_minus_B
+                                (rbc(i+goff.x,j+goff.y,k+goff.z,0),
+                                 rbc(i+goff.x,j+goff.y,k+goff.z,1), dxi) : Real(0.0);
+                            Real ebfac;
+                            geb = mlebabeclap_domain_ghost_in_eb(ic,jc,kc, idim, side, b, ap(i,j,k),
+                                                                 beb(ic,jc,kc,n), omb, vfrc,
+                                                                 AMREX_D_DECL(apx,apy,apz),
+                                                                 ba, bc, dxinv, ebfac);
+                        }
+                        b = (b*ap(i,j,k) - geb) / vfrc(ic,jc,kc);
+                    }
+                    bout(i,j,k,n) = b;
+                });
+            }
+        }
+    }
+
+    return r;
+}
+
 void
 MLEBABecLap::averageDownCoeffs ()
 {
@@ -1750,6 +1856,100 @@ MLEBABecLap::getEBFluxes (const Vector<MultiFab*>& a_flux, const Vector<MultiFab
                                            is_eb_inhomog, dxinvarr);
                     });
                 }
+            }
+
+            addDomainBCToEBFlux(amrlev, *a_flux[amrlev], *a_sol[amrlev]);
+        }
+    }
+}
+
+void
+MLEBABecLap::addDomainBCToEBFlux (int amrlev, MultiFab& flux, const MultiFab& sol) const
+{
+    if (!hasInhomogNeumannBC() && !hasRobinBC()) { return; }
+
+    const int mglev = 0;
+    const auto *factory = dynamic_cast<EBFArrayBoxFactory const*>(m_factory[amrlev][mglev].get());
+    if (factory == nullptr || factory->isAllRegular()) { return; }
+
+    const int ncomp = getNComp();
+    const Box& domain = m_geom[amrlev][mglev].Domain();
+    const auto dxinv = m_geom[amrlev][mglev].InvCellSizeArray();
+
+    const FabArray<EBCellFlagFab>& flags = factory->getMultiEBCellFlagFab();
+    const MultiFab& vfrac = factory->getVolFrac();
+    auto area = factory->getAreaFrac();
+    const MultiCutFab& barea = factory->getBndryArea();
+    const MultiCutFab& bcent = factory->getBndryCent();
+    const auto& bndry = *m_bndry_sol[amrlev];
+
+    MFItInfo mfi_info;
+    if (Gpu::notInLaunchRegion()) { mfi_info.SetDynamic(true); }
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(flux, mfi_info); mfi.isValid(); ++mfi)
+    {
+        const Box& vbx = mfi.validbox();
+        if (flags[mfi].getType(vbx) != FabType::singlevalued) { continue; }
+
+        Array4<EBCellFlag const> const& flag = flags.const_array(mfi);
+        Array4<Real const> const& vfrc = vfrac.const_array(mfi);
+        AMREX_D_TERM(Array4<Real const> const& apx = area[0]->const_array(mfi);,
+                     Array4<Real const> const& apy = area[1]->const_array(mfi);,
+                     Array4<Real const> const& apz = area[2]->const_array(mfi););
+        Array4<Real const> const& bc = bcent.const_array(mfi);
+        Array4<Real const> const& beb = m_eb_b_coeffs[amrlev][mglev]->const_array(mfi);
+        Array4<Real const> const& ba = barea.const_array(mfi);
+        Array4<Real const> const& phi = sol.const_array(mfi);
+        Array4<Real> const& feb = flux.array(mfi);
+
+        for (OrientationIter oit; oit.isValid(); ++oit) {
+            const Orientation ori = oit();
+            const int idim = ori.coordDir();
+            const int side = ori.isLow() ? 0 : 1;
+            const Box& gbx = amrex::adjCell(vbx, ori);
+            if (domain.contains(gbx)) { continue; }
+            const Real dxi = dxinv[idim];
+            Array4<Real const> const& ap = area[idim]->const_array(mfi);
+            Array4<Real const> const& bf = m_b_coeffs[amrlev][mglev][idim].const_array(mfi);
+            // from the ghost cell to the cell inside, and to the face
+            const Dim3 off = (IntVect::TheDimensionVector(idim)*(1-2*side)).dim3();
+            const Dim3 foff = (IntVect::TheDimensionVector(idim)*(1-side)).dim3();
+            for (int icomp = 0; icomp < ncomp; ++icomp) {
+                const auto bct = ori.isLow() ? m_lobc_orig[icomp][idim]
+                                             : m_hibc_orig[icomp][idim];
+                const bool is_robin = (bct == LinOpBCType::Robin);
+                if (!is_robin && bct != LinOpBCType::inhomogNeumann) { continue; }
+                Array4<Real const> const& bv = bndry.bndryValues(ori).multiFab().const_array(mfi,icomp);
+                Array4<Real const> const& rbc = is_robin
+                    ? m_robin_bcval[amrlev]->const_array(mfi,icomp*3) : Array4<Real const>{};
+                AMREX_HOST_DEVICE_PARALLEL_FOR_3D ( gbx, i, j, k,
+                {
+                    const int ic = i+off.x;
+                    const int jc = j+off.y;
+                    const int kc = k+off.z;
+                    if (flag(ic,jc,kc).isSingleValued()) {
+                        // d: ghost value from the BC minus the homogeneous Neumann one
+                        Real d;
+                        Real omb = Real(0.0);
+                        if (is_robin) {
+                            omb = mlebabeclap_robin_one_minus_B(rbc(i,j,k,0), rbc(i,j,k,1), dxi);
+                            d = rbc(i,j,k,2) / (rbc(i,j,k,1)*dxi + rbc(i,j,k,0)*Real(0.5))
+                                - omb * phi(ic,jc,kc,icomp);
+                        } else {
+                            d = Real(2*side-1) * bv(i,j,k) / dxi;
+                        }
+                        Real ebfac;
+                        Real r = mlebabeclap_domain_ghost_in_eb(ic,jc,kc, idim, side,
+                                                                bf(i+foff.x,j+foff.y,k+foff.z,icomp),
+                                                                ap(i+foff.x,j+foff.y,k+foff.z),
+                                                                beb(ic,jc,kc,icomp), omb, vfrc,
+                                                                AMREX_D_DECL(apx,apy,apz),
+                                                                ba, bc, dxinv, ebfac);
+                        if (r != Real(0.0)) { feb(ic,jc,kc,icomp) += r / ebfac * d; }
+                    }
+                });
             }
         }
     }
