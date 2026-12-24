@@ -26,4 +26,24 @@ if (AMReX_GPU_BACKEND STREQUAL NONE)
         unset(_ctest_params)
         unset(_input_files)
     endforeach()
+
+    # Neumann on every lo face and on x-hi. The algebraic type solves
+    # with the AlgMG matrix.
+    foreach(D IN LISTS AMReX_SPACEDIM)
+        if (D EQUAL 1)
+            continue()
+        endif ()
+
+        set(_sources main.cpp MyTest.cpp MyTest.H MyTestPlotfile.cpp)
+        set(_input_files)
+
+        setup_test(${D} _sources _input_files
+           BASE_NAME LinearSolvers_NodeTensorLap_Neumann
+           CMDLINE_PARAMS "multigrid_types=algebraic geometric"
+           CMDLINE_PARAMS_AFTER_INPUTS "neumann_lo=1 1 1" "neumann_hi=1 0 0" "beta=0.5 0.4 0.3"
+                                       n_cell=64 max_grid_size=32 max_iter=50 do_plots=0)
+
+        unset(_sources)
+        unset(_input_files)
+    endforeach()
 endif ()

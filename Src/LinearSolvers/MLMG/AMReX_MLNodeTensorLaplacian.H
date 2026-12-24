@@ -16,7 +16,8 @@ namespace amrex {
 // del dot (sigma grad phi) = rhs
 // where phi and rhs are nodal multifab, and sigma is a tensor constant.
 // It is assumed that tensor is symmetric tensor of rank AMREX_SPACEDIM.
-// Only periodic and Dirichlet are supported.
+// Periodic, Dirichlet, Neumann and inflow BCs are supported. Neumann and inflow
+// mirror phi, i.e., d(phi)/dn = 0, not n dot (sigma grad phi) = 0.
 
 class MLNodeTensorLaplacian
     : public MLNodeLinOp

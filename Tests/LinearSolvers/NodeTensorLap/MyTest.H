@@ -39,6 +39,9 @@ private:
     int max_fmg_iter = 0;
     int max_coarsening_level = 30;
     int use_hypre = 0;
+    // 1: Neumann instead of Dirichlet on that face
+    amrex::Vector<int> neumann_lo{0,0,0};
+    amrex::Vector<int> neumann_hi{0,0,0};
     amrex::Real reltol = amrex::Real(1.e-11);
     amrex::Vector<std::string> multigrid_types{"geometric"};
     amrex::MultigridType multigrid_type = amrex::MultigridType::geometric;

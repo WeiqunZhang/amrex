@@ -3,6 +3,8 @@
 #include <AMReX_MLNodeTensorLap_K.H>
 #include <AMReX_MultiFabUtil.H>
 
+#include <limits>
+
 namespace amrex {
 
 MLNodeTensorLaplacian::MLNodeTensorLaplacian (const Vector<Geometry>& a_geom,
@@ -373,6 +375,27 @@ MLNodeTensorLaplacian::fixUpResidualMask (int /*amrlev*/, iMultiFab& /*resmsk*/)
 
 #if (AMREX_SPACEDIM > 1)
 
+namespace {
+    // Node index of the lo ([0]) and hi ([1]) Neumann/inflow faces, or
+    // lowest() for other faces. Fapply mirrors the ghost nodes there.
+    Array<GpuArray<int,AMREX_SPACEDIM>,2>
+    neumannFaces (Geometry const& geom, GpuArray<LinOpBCType,AMREX_SPACEDIM> const& lobc,
+                  GpuArray<LinOpBCType,AMREX_SPACEDIM> const& hibc)
+    {
+        auto is_neumann = [] (LinOpBCType t) {
+            return t == LinOpBCType::Neumann || t == LinOpBCType::inflow;
+        };
+        constexpr int none = std::numeric_limits<int>::lowest();
+        const Box& nddom = amrex::surroundingNodes(geom.Domain());
+        Array<GpuArray<int,AMREX_SPACEDIM>,2> r;
+        for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+            r[0][idim] = is_neumann(lobc[idim]) ? nddom.smallEnd(idim) : none;
+            r[1][idim] = is_neumann(hibc[idim]) ? nddom.bigEnd(idim) : none;
+        }
+        return r;
+    }
+}
+
 #if defined(AMREX_USE_HYPRE)
 void
 MLNodeTensorLaplacian::fillIJMatrix (MFIter const& mfi,
@@ -406,6 +429,9 @@ MLNodeTensorLaplacian::fillMatrix_doit (int mglev, MFIter const& mfi,
     auto const& s = scaledSigma(amrlev, mglev);
 
     const Box& ndbx = mfi.validbox();
+    auto const neumann = neumannFaces(Geom(amrlev,mglev), LoBC(), HiBC());
+    auto const& neumann_lo = neumann[0];
+    auto const& neumann_hi = neumann[1];
 
 #ifdef AMREX_USE_GPU
     if (Gpu::inLaunchRegion()) {
@@ -430,13 +456,15 @@ MLNodeTensorLaplacian::fillMatrix_doit (int mglev, MFIter const& mfi,
              {
                  Dim3 node = nodelap_detail::GetNode()(ndlo, ndlen, offset);
                  mlndtslap_fill_ijmatrix_gpu(ps, node.x, node.y, node.z, offset,
-                                             ndbx, gid, lid, ncols, cols, mat, s);
+                                             ndbx, gid, lid, ncols, cols, mat, s,
+                                             neumann_lo, neumann_hi);
              },
              amrex::Scan::Type::exclusive);
     } else
 #endif
     {
-        mlndtslap_fill_ijmatrix_cpu(ndbx, gid, lid, ncols, cols, mat, s);
+        mlndtslap_fill_ijmatrix_cpu(ndbx, gid, lid, ncols, cols, mat, s,
+                                    neumann_lo, neumann_hi);
         Long nentries = 0;
         amrex::LoopOnCpu(ndbx, [&] (int i, int j, int k) noexcept
         {
@@ -447,14 +475,24 @@ MLNodeTensorLaplacian::fillMatrix_doit (int mglev, MFIter const& mfi,
 }
 
 void
-MLNodeTensorLaplacian::fillRHS (int /*mglev*/, MFIter const& mfi, Array4<int const> const& lid,
+MLNodeTensorLaplacian::fillRHS (int mglev, MFIter const& mfi, Array4<int const> const& lid,
                                 Real* rhs, Array4<Real const> const& bfab) const
 {
+    const int amrlev = 0;
+    auto const neumann = neumannFaces(Geom(amrlev,mglev), LoBC(), HiBC());
+    auto const& neumann_lo = neumann[0];
+    auto const& neumann_hi = neumann[1];
+
     const Box& bx = mfi.validbox();
     AMREX_HOST_DEVICE_PARALLEL_FOR_3D(bx, i, j, k,
     {
         if (lid(i,j,k) >= 0) {
-            rhs[lid(i,j,k)] = bfab(i,j,k);
+            // Halved per Neumann/inflow face, like the matrix rows.
+            Real fac = Real(1.0);
+            AMREX_D_TERM(if ((neumann_lo[0] == i) || (neumann_hi[0] == i)) { fac *= Real(0.5); },
+                         if ((neumann_lo[1] == j) || (neumann_hi[1] == j)) { fac *= Real(0.5); },
+                         if ((neumann_lo[2] == k) || (neumann_hi[2] == k)) { fac *= Real(0.5); })
+            rhs[lid(i,j,k)] = fac * bfab(i,j,k);
         }
     });
 }

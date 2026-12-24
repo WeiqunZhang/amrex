@@ -28,12 +28,12 @@ MyTest::solve ()
     MLNodeTensorLaplacian linop(geom, grids, dmap,
                                 LPInfo().setMaxCoarseningLevel(max_coarsening_level));
 
-    linop.setDomainBC({AMREX_D_DECL(LinOpBCType::Dirichlet,
-                                    LinOpBCType::Dirichlet,
-                                    LinOpBCType::Dirichlet)},
-                      {AMREX_D_DECL(LinOpBCType::Dirichlet,
-                                    LinOpBCType::Dirichlet,
-                                    LinOpBCType::Dirichlet)});
+    // The exact solution has zero normal derivative on all faces.
+    auto bc = [] (int neumann) {
+        return neumann ? LinOpBCType::Neumann : LinOpBCType::Dirichlet;
+    };
+    linop.setDomainBC({AMREX_D_DECL(bc(neumann_lo[0]), bc(neumann_lo[1]), bc(neumann_lo[2]))},
+                      {AMREX_D_DECL(bc(neumann_hi[0]), bc(neumann_hi[1]), bc(neumann_hi[2]))});
 
     linop.setBeta(beta);
 
@@ -104,6 +104,8 @@ MyTest::readParameters ()
     if (use_hypre) max_coarsening_level = 0;
 #endif
 
+    pp.queryarr("neumann_lo", neumann_lo, 0, AMREX_SPACEDIM);
+    pp.queryarr("neumann_hi", neumann_hi, 0, AMREX_SPACEDIM);
     pp.query("verbose", verbose);
     pp.query("do_plots", do_plots);
     pp.query("bottom_verbose", bottom_verbose);
