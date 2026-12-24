@@ -194,7 +194,8 @@ MLCellABecLapT<MF>::define (const Vector<Geometry>& a_geom,
 {
     BL_PROFILE("MLCellABecLap::define(overset)");
 
-    AMREX_ALWAYS_ASSERT(!this->hasHiddenDimension());
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!a_info.hasHiddenDimension(),
+                                     "A hidden direction does not work with an overset mask");
 
     this->m_lpinfo_arg = a_info;
 

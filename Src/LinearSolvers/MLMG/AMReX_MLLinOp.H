@@ -90,6 +90,7 @@ struct LPInfo
     //! Lock the direction \p n used for semicoarsening (-1 restores the default heuristic).
     LPInfo& setSemicoarseningDirection (int n) noexcept { semicoarsening_direction = n; return *this; }
     //! Specify a dimension \p n that should be treated as “hidden” (e.g., for thin domains).
+    //! MLEBABecLap, the tensor and nodal operators, and overset masks do not support this.
     LPInfo& setHiddenDirection (int n) noexcept { hidden_direction = n; return *this; }
     //! Enable deterministic reductions even on GPUs (slower but reproducible) by toggling \p x.
     //! This also makes the GPU Gauss-Seidel smoother of MLEBABecLap race-free at cut cells.

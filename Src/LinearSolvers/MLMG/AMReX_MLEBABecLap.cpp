@@ -61,6 +61,9 @@ MLEBABecLap::define (const Vector<Geometry>& a_geom,
 {
     BL_PROFILE("MLEBABecLap::define()");
 
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!a_info.hasHiddenDimension(),
+                                     "MLEBABecLap does not support a hidden direction");
+
     this->m_ncomp = a_ncomp;
 
     Vector<FabFactory<FArrayBox> const*> _factory;
@@ -82,6 +85,9 @@ MLEBABecLap::define (const Vector<Geometry>& a_geom,
                      int a_ncomp)
 {
     BL_PROFILE("MLEBABecLap::define(overset)");
+
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!a_info.hasHiddenDimension(),
+                                     "MLEBABecLap does not support a hidden direction");
 
     this->m_ncomp = a_ncomp;
 
