@@ -1,5 +1,11 @@
 #include "AMReX_distFcnElement.H"
 
+#include <AMReX_Algorithm.H>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 /* ---------------------------------------------------------------------------*/
 /* Implementation for Distance Function 2D Base Class */
 /* ---------------------------------------------------------------------------*/
@@ -39,6 +45,30 @@ int distFcnElement2d::solve_thomas (const std::vector<amrex::Real> &a,
 /* ---------------------------------------------------------------------------*/
 
 namespace amrex {
+
+namespace {
+  // Distance in one direction from p to the interval that contains a spline
+  // segment, which is in the convex hull of its Bezier control points.
+  amrex::Real dist_to_range (amrex::Real p, amrex::Real y0, amrex::Real y1,
+                             amrex::Real D0, amrex::Real D1)
+  {
+    auto const [lo, hi] = std::minmax({y0, y0+D0/Real(3.0), y1-D1/Real(3.0), y1});
+    return std::max({lo-p, p-hi, Real(0.0)});
+  }
+
+  // Upper bound of the distance to the spline: the closest control point,
+  // with a margin for roundoff
+  amrex::Real dist_to_points (amrex::RealVect const& pt,
+                              std::vector<amrex::Real> const& x,
+                              std::vector<amrex::Real> const& y)
+  {
+    auto r = std::numeric_limits<amrex::Real>::max();
+    for (std::size_t i=0; i<x.size(); ++i) {
+      r = std::min(r, std::hypot(pt[0]-x[i], pt[1]-y[i]));
+    }
+    return r*Real(1.0001);
+  }
+}
 
 distFcnElement2d* SplineDistFcnElement2d::newDistFcnElement2d() const {
   auto* newSpline = new SplineDistFcnElement2d();
@@ -89,7 +119,12 @@ amrex::Real SplineDistFcnElement2d::cpdist(amrex::RealVect pt,
   amrex::RealVect cp;
   amrex::Real dist;
   int nsplines = static_cast<int>(Dx.size() - 1);
+  amrex::Real const bound = dist_to_points(pt, control_points_x, control_points_y);
   for (int i=0; i<nsplines; ++i) {
+    // Skip segments that cannot be closer
+    if (std::hypot(dist_to_range(pt[0], control_points_x[i], control_points_x[i+1], Dx[i], Dx[i+1]),
+                   dist_to_range(pt[1], control_points_y[i], control_points_y[i+1], Dy[i], Dy[i+1]))
+        > std::min(dmin,bound)) { continue; }
     single_spline_cpdist(pt, control_points_x[i], control_points_x[i+1],
                          Dx[i], Dx[i+1],
                          control_points_y[i], control_points_y[i+1],
@@ -113,7 +148,12 @@ amrex::Real SplineDistFcnElement2d::cpside(amrex::RealVect pt,
   amrex::Real dist;
   amrex::Real x0=0., x1=0., y0=0., y1=0., Dx0=0., Dx1=0., Dy0=0., Dy1=0., tmin=0.;
   int nsplines = static_cast<int>(Dx.size() - 1);
+  amrex::Real const bound = dist_to_points(pt, control_points_x, control_points_y);
   for (int i=0; i<nsplines; ++i) {
+    // Skip segments that cannot be closer
+    if (std::hypot(dist_to_range(pt[0], control_points_x[i], control_points_x[i+1], Dx[i], Dx[i+1]),
+                   dist_to_range(pt[1], control_points_y[i], control_points_y[i+1], Dy[i], Dy[i+1]))
+        > std::min(dmin,bound)) { continue; }
     single_spline_cpdist(pt, control_points_x[i], control_points_x[i+1],
                          Dx[i], Dx[i+1],
                          control_points_y[i], control_points_y[i+1],
@@ -140,19 +180,11 @@ amrex::Real SplineDistFcnElement2d::cpside(amrex::RealVect pt,
   amrex::RealVect B;
   amrex::Real dx, dx2, dy, dy2;
 
-  auto tangentDist = Real(0.001);
-  if (dmin < tangentDist) {
-    // by the cross product
-    // with tangent and vector to point
-    dxbydt(tmin, x0, x1, Dx0, Dx1, dx, dx2);
-    dxbydt(tmin, y0, y1, Dy0, Dy1, dy, dy2);
-    B[0] = dx;
-    B[1] = dy;
-  } else {
-    // If 'far', by cross product with line between control points
-    B[0] = x1-x0;
-    B[1] = y1-y0;
-  }
+  // by the cross product with the tangent at the closest point
+  dxbydt(tmin, x0, x1, Dx0, Dx1, dx, dx2);
+  dxbydt(tmin, y0, y1, Dy0, Dy1, dy, dy2);
+  B[0] = dx;
+  B[1] = dy;
 
   amrex::Real AcrossB = A[0]*B[1] - A[1]*B[0];
 
@@ -176,35 +208,40 @@ void SplineDistFcnElement2d::single_spline_cpdist(amrex::RealVect pt,
                                     amrex::Real& t, amrex::RealVect& mincp,
                                     amrex::Real& mindist)
 {
-  t = Real(0.5);
+  // The distance may have several local minima, so Newton's method is started
+  // from a number of points. The ends of the segment are among them.
+  constexpr int nstarts = 5;
+  constexpr int maxIters = 30;
+  constexpr amrex::Real tol = Real(10.0)*std::numeric_limits<amrex::Real>::epsilon();
 
-  amrex::RealVect spt, deltapt;
-  const int maxIters = 1;
-
-  amrex::Real dxf, d2xf, dyf, d2yf, tnew;
-
-  for (int i=0; i<maxIters; ++i) {
-    mindist = dist(pt, x0, x1, Dx0, Dx1, y0, y1, Dy0, Dy1, t, spt);
-    dxbydt(t, y0, y1, Dy0, Dy1, dyf, d2yf);
-    dxbydt(t, x0, x1, Dx0, Dx1, dxf, d2xf);
-
-    deltapt =  spt - pt;
-    tnew = t - (deltapt[0]*dxf + deltapt[1]*dyf) / (
-      dxf*dxf + dyf*dyf + deltapt[0]*d2xf + deltapt[1]*d2yf);
-
-    if (tnew < Real(0.0)) {
-      tnew = Real(0.0);
-    } else if (tnew > Real(1.0)) {
-      tnew = Real(1.0);
+  auto try_point = [&] (amrex::Real tt)
+  {
+    amrex::RealVect spt;
+    amrex::Real d = dist(pt, x0, x1, Dx0, Dx1, y0, y1, Dy0, Dy1, tt, spt);
+    if (d < mindist) {
+      mindist = d;
+      mincp = spt;
+      t = tt;
     }
-    t = tnew;
-  }
-  mindist = dist(pt, x0, x1, Dx0, Dx1, y0, y1, Dy0, Dy1, tnew, spt);
-  mincp = spt;
+    return spt;
+  };
 
-  if (mindist == Real(0.0)) {
-    std::cout << "identified minimum distance of 0.0 at t = " << t
-              << "; cp = " << mincp << " for p = " << pt << '\n';
+  t = Real(0.0);
+  mindist = std::numeric_limits<amrex::Real>::max();
+  for (int n=0; n<nstarts; ++n) {
+    amrex::Real tn = Real(n)/Real(nstarts-1);
+    for (int i=0; i<maxIters; ++i) {
+      amrex::RealVect deltapt = try_point(tn) - pt;
+      amrex::Real dxf, d2xf, dyf, d2yf;
+      dxbydt(tn, x0, x1, Dx0, Dx1, dxf, d2xf);
+      dxbydt(tn, y0, y1, Dy0, Dy1, dyf, d2yf);
+      amrex::Real denom = dxf*dxf + dyf*dyf + deltapt[0]*d2xf + deltapt[1]*d2yf;
+      if (denom == Real(0.0)) { break; }
+      amrex::Real told = tn;
+      tn = amrex::Clamp(tn - (deltapt[0]*dxf + deltapt[1]*dyf)/denom, Real(0.0), Real(1.0));
+      if (std::abs(tn-told) <= tol) { break; }
+    }
+    try_point(tn);
   }
 }
 
