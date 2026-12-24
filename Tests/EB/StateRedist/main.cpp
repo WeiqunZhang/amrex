@@ -18,6 +18,9 @@
 //      answer must come back unchanged to roundoff; a cell whose volume is counted
 //      in nbhd_vol but whose state is left out of Qhat shows up as a nonzero update.
 //
+// It also redistributes a *linear* state next to ext_dir and hoextrap faces, where the
+// ghost cells hold the value on the domain face.  It must come back unchanged as well.
+//
 #include <AMReX.H>
 #include <AMReX_EB2.H>
 #include <AMReX_EB2_IF_Plane.H>
@@ -200,16 +203,61 @@ int synthetic_case (int n_cell, IntVect const& cell, Real vfrac_of_cell,
     return (nbad > 0) ? 1 : 0;
 }
 
+// Fill a linear state at the cell centroids.  Ghost cells outside the domain get the value
+// on the domain face (at the face centroid), or on the domain edge or corner.
+void fill_linear (Box const& gbx, Box const& domain, Array4<Real> const& u,
+                  Array4<EBCellFlag const> const& flag, Array4<Real const> const& ccent,
+                  AMREX_D_DECL(Array4<Real const> const& fcx,
+                               Array4<Real const> const& fcy,
+                               Array4<Real const> const& fcz),
+                  GpuArray<Real,AMREX_SPACEDIM> const& dx)
+{
+    const GpuArray<Array4<Real const>,AMREX_SPACEDIM> fc{AMREX_D_DECL(fcx,fcy,fcz)};
+    const GpuArray<Real,AMREX_SPACEDIM> slope{AMREX_D_DECL(Real(1),Real(0.7),Real(0.4))};
+    amrex::ParallelFor(gbx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+    {
+        const IntVect iv(AMREX_D_DECL(i,j,k));
+        IntVect face = iv;
+        int nout = 0;
+        int dir = -1;
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            if (iv[d] < domain.smallEnd(d)) {
+                face[d] = domain.smallEnd(d); ++nout; dir = d;
+            } else if (iv[d] > domain.bigEnd(d)) {
+                face[d] = domain.bigEnd(d)+1; ++nout; dir = d;
+            }
+        }
+        Real v = Real(3);
+        int comp = 0; // component of the face centroid
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            Real x = static_cast<Real>(face[d]);
+            if (iv[d] >= domain.smallEnd(d) && iv[d] <= domain.bigEnd(d)) {
+                x += Real(0.5);
+                if (nout == 1) {
+                    x += fc[dir](face,comp);
+                } else if (flag(i,j,k).isSingleValued()) {
+                    x += ccent(i,j,k,d);
+                }
+            }
+            if (d != dir) { ++comp; }
+            v += slope[d]*x*dx[d];
+        }
+        u(i,j,k) = v;
+    });
+}
+
 //
 // Test 2: cut-cell geometry.
 //
 // Cut the domain with a surface, check the same invariant everywhere, then
-// redistribute a constant state and check that it comes back unchanged.
+// redistribute a state and check that it comes back unchanged.  The state is linear
+// if the non-periodic faces are ext_dir or hoextrap, and constant otherwise.
 //
 template <typename IF>
 int geometry_case (int n_cell, Array<int,AMREX_SPACEDIM> const& is_per, IF const& impfunc,
-                   int max_grid_size, std::string const& label)
+                   int max_grid_size, std::string const& label, int bctype = BCType::foextrap)
 {
+    const bool linear = (bctype == BCType::ext_dir || bctype == BCType::hoextrap);
     const Box domain(IntVect(0), IntVect(n_cell-1));
     const RealBox rb({AMREX_D_DECL(Real(0),Real(0),Real(0))},
                      {AMREX_D_DECL(Real(1),Real(1),Real(1))});
@@ -229,6 +277,7 @@ int geometry_case (int n_cell, Array<int,AMREX_SPACEDIM> const& is_per, IF const
     MultiFab dUdt_in (ba, dm, ncomp, 4, MFInfo(), factory);
     MultiFab dUdt_out(ba, dm, ncomp, 0, MFInfo(), factory);
     MultiFab scratch (ba, dm, ncomp, 4, MFInfo(), factory);
+    MultiFab U_out   (ba, dm, ncomp, 0, MFInfo(), factory);
 
     U_in.setVal(Real(1));
     dUdt_in.setVal(Real(0));
@@ -239,8 +288,8 @@ int geometry_case (int n_cell, Array<int,AMREX_SPACEDIM> const& is_per, IF const
     Vector<BCRec> bcrec(ncomp);
     for (int n = 0; n < ncomp; ++n) {
         for (int d = 0; d < AMREX_SPACEDIM; ++d) {
-            bcrec[n].setLo(d, is_per[d] ? BCType::int_dir : BCType::foextrap);
-            bcrec[n].setHi(d, is_per[d] ? BCType::int_dir : BCType::foextrap);
+            bcrec[n].setLo(d, is_per[d] ? BCType::int_dir : bctype);
+            bcrec[n].setHi(d, is_per[d] ? BCType::int_dir : bctype);
         }
     }
     Gpu::DeviceVector<BCRec> d_bcrec(ncomp);
@@ -285,6 +334,15 @@ int geometry_case (int n_cell, Array<int,AMREX_SPACEDIM> const& is_per, IF const
             nbad += amrex::get<0>(reduce_data.value());
         }
 
+        if (linear) {
+            fill_linear(amrex::grow(bx,5), domain, U_in.array(mfi), flagfab.const_array(),
+                        ccent.const_array(mfi),
+                        AMREX_D_DECL(facecent[0]->const_array(mfi),
+                                     facecent[1]->const_array(mfi),
+                                     facecent[2]->const_array(mfi)),
+                        geom.CellSizeArray());
+        }
+
         ApplyRedistribution(bx, ncomp, dUdt_out.array(mfi), dUdt_in.array(mfi),
                             U_in.const_array(mfi), scratch.array(mfi), flagfab.const_array(),
                             AMREX_D_DECL(areafrac[0]->const_array(mfi),
@@ -297,9 +355,22 @@ int geometry_case (int n_cell, Array<int,AMREX_SPACEDIM> const& is_per, IF const
                             ccent.const_array(mfi), d_bcrec.data(), geom,
                             Real(1), "StateRedist");
 
+        ApplyInitialRedistribution(bx, ncomp, U_out.array(mfi), U_in.array(mfi),
+                                   flagfab.const_array(),
+                                   AMREX_D_DECL(areafrac[0]->const_array(mfi),
+                                                areafrac[1]->const_array(mfi),
+                                                areafrac[2]->const_array(mfi)),
+                                   vfrac.const_array(mfi),
+                                   AMREX_D_DECL(facecent[0]->const_array(mfi),
+                                                facecent[1]->const_array(mfi),
+                                                facecent[2]->const_array(mfi)),
+                                   ccent.const_array(mfi), d_bcrec.data(), geom, "StateRedist");
+
         // Covered cells are filled with a large sentinel by design, so only the
         // uncovered cells carry a meaningful update.
         auto const& dudt = dUdt_out.const_array(mfi);
+        auto const& uin  = U_in.const_array(mfi);
+        auto const& uout = U_out.const_array(mfi);
         auto const& flag = flagfab.const_array();
         {
             ReduceOps<ReduceOpMax> reduce_op;
@@ -308,7 +379,9 @@ int geometry_case (int n_cell, Array<int,AMREX_SPACEDIM> const& is_per, IF const
             reduce_op.eval(bx, reduce_data,
             [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept -> ReduceTuple
             {
-                return { flag(i,j,k).isCovered() ? Real(0) : std::abs(dudt(i,j,k,0)) };
+                return { flag(i,j,k).isCovered() ? Real(0)
+                         : amrex::max(std::abs(dudt(i,j,k,0)),
+                                      std::abs(uout(i,j,k,0)-uin(i,j,k,0))) };
             });
             max_update = amrex::max(max_update, amrex::get<0>(reduce_data.value()));
         }
@@ -317,11 +390,11 @@ int geometry_case (int n_cell, Array<int,AMREX_SPACEDIM> const& is_per, IF const
     ParallelDescriptor::ReduceIntSum(nbad);
     ParallelDescriptor::ReduceRealMax(max_update);
 
-    // A constant state must come back to roundoff, in either precision.
+    // The state must come back to roundoff, in either precision.
     const Real tol = Real(100.)*std::numeric_limits<Real>::epsilon();
     const bool failed = (nbad > 0) || (max_update > tol);
     amrex::Print() << "  " << label << " : " << nbad << " neighbors outside the domain, "
-                   << "max |update| of a constant state = " << max_update
+                   << "max |update| of a " << (linear ? "linear" : "constant") << " state = " << max_update
                    << (failed ? "   ** FAILED **" : "") << '\n';
     return failed ? 1 : 0;
 }
@@ -368,6 +441,10 @@ int main (int argc, char* argv[])
         nfail += geometry_case(17, {0,0}, PlaneIF({0.42_rt,0.42_rt}, {0.9_rt,0.4_rt}),  9, "non-periodic,   4 boxes");
         nfail += geometry_case(16, {1,0}, PeriodicIF({0.30_rt,0.30_rt}, {0.9_rt,0.8_rt}, 0.3_rt), 9, "x-periodic,     4 boxes");
         nfail += geometry_case(16, {1,1}, PeriodicIF({0.42_rt,0.17_rt}, {0.9_rt,0.8_rt}, 0.3_rt), 4, "fully periodic, 16 boxes");
+        amrex::Print() << "Redistributing a linear state next to ext_dir and hoextrap faces:\n";
+        nfail += geometry_case(17, {0,0}, PlaneIF({0.42_rt,0.42_rt}, {0.9_rt,0.4_rt}), 17, "ext_dir,        1 box ", BCType::ext_dir);
+        nfail += geometry_case(17, {0,0}, PlaneIF({0.42_rt,0.42_rt}, {-0.4_rt,0.9_rt}), 9, "hoextrap,       4 boxes", BCType::hoextrap);
+        nfail += geometry_case(17, {0,0}, PlaneIF({0.95_rt,0.95_rt}, {0.9_rt,0.4_rt}), 17, "ext_dir, corner       ", BCType::ext_dir);
 #else
         using EB2::PlaneIF;
         nfail += geometry_case(17, {0,0,0}, PlaneIF({0.30_rt,0.30_rt,0.30_rt}, {0.9_rt,0.8_rt,0.7_rt}),  17, "non-periodic,   1 box ");
@@ -377,6 +454,10 @@ int main (int argc, char* argv[])
         nfail += geometry_case(16, {1,0,0}, PeriodicIF({0.30_rt,0.30_rt,0.30_rt}, {0.9_rt,0.8_rt,0.7_rt}, 0.3_rt), 9, "x-periodic,     8 boxes");
         nfail += geometry_case(16, {1,1,1}, PeriodicIF({0.42_rt,0.17_rt,0.61_rt}, {0.9_rt,0.8_rt,0.7_rt}, 0.3_rt), 8, "fully periodic, 8 boxes");
         nfail += geometry_case(16, {1,1,1}, PeriodicIF({0.55_rt,0.05_rt,0.80_rt}, {0.6_rt,0.5_rt,0.4_rt}, -0.2_rt), 4, "fully periodic, 64 boxes");
+        amrex::Print() << "Redistributing a linear state next to ext_dir and hoextrap faces:\n";
+        nfail += geometry_case(17, {0,0,0}, PlaneIF({0.42_rt,0.42_rt,0.42_rt}, {0.9_rt,0.4_rt,0.2_rt}), 17, "ext_dir,        1 box ", BCType::ext_dir);
+        nfail += geometry_case(17, {0,0,0}, PlaneIF({0.42_rt,0.42_rt,0.42_rt}, {-0.4_rt,0.2_rt,0.9_rt}), 9, "hoextrap,       8 boxes", BCType::hoextrap);
+        nfail += geometry_case(17, {0,0,0}, PlaneIF({0.95_rt,0.95_rt,0.95_rt}, {0.9_rt,0.4_rt,0.55_rt}), 17, "ext_dir, corner       ", BCType::ext_dir);
 #endif
 
         if (nfail > 0) {

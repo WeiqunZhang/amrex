@@ -400,12 +400,27 @@ MLStateRedistribute ( Box const& bx, int ncomp,
                          Real slope_y = slopes_eb_arr(i,j,k,1);,
                          Real slope_z = slopes_eb_arr(i,j,k,2););
 
+            int const boundary_mask = (classify_arr(i,j,k) >> 5) & 0x3f;
+            bool const extdir_ilo = (boundary_mask & (1 << 0)) != 0;
+            bool const extdir_ihi = (boundary_mask & (1 << 1)) != 0;
+            bool const extdir_jlo = (boundary_mask & (1 << 2)) != 0;
+            bool const extdir_jhi = (boundary_mask & (1 << 3)) != 0;
+#if (AMREX_SPACEDIM == 3)
+            bool const extdir_klo = (boundary_mask & (1 << 4)) != 0;
+            bool const extdir_khi = (boundary_mask & (1 << 5)) != 0;
+#endif
+
             // We do the limiting separately because this limiter limits the slope based on the values
             //    extrapolated to the cell centroid (cent_hat) locations - unlike the limiter in amrex
             //    which bases the limiting on values extrapolated to the face centroids.
+            //    Ghost values at ext_dir/hoextrap faces are on the face, as in the slope computation.
             amrex_apply_centroid_limiter(i,j,k,n,Qhat,flag,
                                          AMREX_D_DECL(slope_x,slope_y,slope_z),
-                                         cent_hat);
+                                         cent_hat,AMREX_D_DECL(fcx,fcy,fcz),
+                                         AMREX_D_DECL(extdir_ilo, extdir_jlo, extdir_klo),
+                                         AMREX_D_DECL(extdir_ihi, extdir_jhi, extdir_khi),
+                                         AMREX_D_DECL(domain_ilo, domain_jlo, domain_klo),
+                                         AMREX_D_DECL(domain_ihi, domain_jhi, domain_khi));
 
             AMREX_D_TERM(slopes_eb_arr(i,j,k,0) = slope_x;,
                          slopes_eb_arr(i,j,k,1) = slope_y;,
@@ -766,12 +781,17 @@ StateRedistribute ( Box const& bx, int ncomp,
                     // We do the limiting separately because this limiter limits the slope based on the values
                     //    extrapolated to the cell centroid (cent_hat) locations - unlike the limiter in amrex
                     //    which bases the limiting on values extrapolated to the face centroids.
+                    //    Ghost values at ext_dir/hoextrap faces are on the face, as in the slope computation.
                     amrex::GpuArray<amrex::Real,AMREX_SPACEDIM> lim_slope = slopes_eb;
                     amrex_apply_centroid_limiter(i,j,k,n,Qhat,flag,
                                                  AMREX_D_DECL(lim_slope[0],
                                                               lim_slope[1],
                                                               lim_slope[2]),
-                                                 cent_hat);
+                                                 cent_hat,AMREX_D_DECL(fcx,fcy,fcz),
+                                                 AMREX_D_DECL(extdir_ilo, extdir_jlo, extdir_klo),
+                                                 AMREX_D_DECL(extdir_ihi, extdir_jhi, extdir_khi),
+                                                 AMREX_D_DECL(domain_ilo, domain_jlo, domain_klo),
+                                                 AMREX_D_DECL(domain_ihi, domain_jhi, domain_khi));
 
                     // Add to the cell itself
                     if (bx.contains(IntVect(AMREX_D_DECL(i,j,k))))
