@@ -820,9 +820,9 @@ Real grad_x_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                     // Add in information about the location of the EB. Exclude
                     // EBs that are outside the domain.
                     if (flag(ii,jj,kk).isSingleValued() &&
-                        domlo_x <= ii && ii <= domhi_x &&
-                        domlo_y <= jj && jj <= domhi_y &&
-                        domlo_z <= kk && kk <= domhi_z)
+                        (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                        (!on_y_face || (domlo_y <= jj && jj <= domhi_y)) &&
+                        (!on_z_face || (domlo_z <= kk && kk <= domhi_z)))
                     {
                         Amatrix(a_ind+27,0) = Real(1.0);
                         Amatrix(a_ind+27,1) = x_off + bcent(ii,jj,kk,0);
@@ -979,9 +979,9 @@ Real grad_y_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                     // Add in information about the location of the EB. Exclude
                     // EBs that are outside the domain.
                     if (flag(ii,jj,kk).isSingleValued() &&
-                        domlo_x <= ii && ii <= domhi_x &&
-                        domlo_y <= jj && jj <= domhi_y &&
-                        domlo_z <= kk && kk <= domhi_z)
+                        (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                        (!on_y_face || (domlo_y <= jj && jj <= domhi_y)) &&
+                        (!on_z_face || (domlo_z <= kk && kk <= domhi_z)))
                     {
                         Amatrix(a_ind+27,0) = Real(1.0);
                         Amatrix(a_ind+27,1) = x_off + bcent(ii,jj,kk,0) - xloc_on_yface;
@@ -1139,9 +1139,9 @@ Real grad_z_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                     // Add in information about the location of the EB. Exclude
                     // EBs that are outside the domain.
                     if (flag(ii,jj,kk).isSingleValued() &&
-                        domlo_x <= ii && ii <= domhi_x &&
-                        domlo_y <= jj && jj <= domhi_y &&
-                        domlo_z <= kk && kk <= domhi_z)
+                        (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                        (!on_y_face || (domlo_y <= jj && jj <= domhi_y)) &&
+                        (!on_z_face || (domlo_z <= kk && kk <= domhi_z)))
                     {
                         Amatrix(a_ind+27,0) = Real(1.0);
                         Amatrix(a_ind+27,1) = x_off + bcent(ii,jj,kk,0) - xloc_on_zface;
@@ -1294,9 +1294,9 @@ Real grad_eb_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                 Amatrix(a_ind,3) = z_off + ccent(ii,jj,kk,2);
 
                 if (flag(ii,jj,kk).isSingleValued() &&
-                    domlo_x <= ii && ii <= domhi_x &&
-                    domlo_y <= jj && jj <= domhi_y &&
-                    domlo_z <= kk && kk <= domhi_z)
+                    (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                    (!on_y_face || (domlo_y <= jj && jj <= domhi_y)) &&
+                    (!on_z_face || (domlo_z <= kk && kk <= domhi_z)))
                 {
                     Amatrix(a_ind+27,0) = Real(1.0);
                     Amatrix(a_ind+27,1) = x_off + bcent(ii,jj,kk,0);

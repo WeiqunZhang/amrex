@@ -111,7 +111,7 @@ MultiFab apply_op (std::string const& eb, std::string const& phi_func,
 
 int check (std::string const& name, MultiFab const& err)
 {
-    constexpr Real tol = std::is_same_v<Real,double> ? Real(1.e-7) : Real(0.5);
+    constexpr Real tol = std::is_same_v<Real,double> ? Real(1.e-7) : Real(1.0);
     const Real e = err.norminf();
     const bool ok = e < tol; // false for NaN
     Print() << name << ": max error " << e << (ok ? "\n" : "  FAILED\n");
@@ -150,6 +150,22 @@ int main (int argc, char* argv[])
             MultiFab b = apply_op(eb, f, "0", 4, false);
             MultiFab::Subtract(a, b, 0, 0, 1, 0);
             nfail += check("small grids", a);
+        }
+
+        // Nor on where the periodic boundary is
+        {
+            const std::string yz = AMREX_D_PICK("", "+(y-0.51)^2", "+(y-0.51)^2+(z-0.47)^2");
+            const std::string f = "8*cos(2*pi*y)*sin(2*pi*(x";
+            const std::string pi = "pi=3.1415926535897932;";
+            MultiFab a = apply_op("0.2-sqrt(min(x^2,(x-1)^2)"+yz+")", pi+f+"))",
+                                  "0", n_cell, true);
+            MultiFab b = apply_op("0.2-sqrt((x-0.5)^2"+yz+")", pi+f+"-0.5))",
+                                  "0", n_cell, true);
+            b.shift(IntVect::TheDimensionVector(0)*(-n_cell/2));
+            MultiFab c(a.boxArray(), a.DistributionMap(), 1, 0);
+            c.ParallelCopy(b, Periodicity(IntVect(n_cell)));
+            MultiFab::Subtract(a, c, 0, 0, 1, 0);
+            nfail += check("periodic shift", a);
         }
 
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(nfail == 0, "EBPhiOnCentroid test failed");

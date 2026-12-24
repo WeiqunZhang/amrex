@@ -600,8 +600,8 @@ Real grad_x_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                 // Add in information about the location of the EB. Exclude
                 // EBs that are outside the domain.
                 if (flag(ii,jj,k).isSingleValued() &&
-                    domlo_x <= ii && ii <= domhi_x &&
-                    domlo_y <= jj && jj <= domhi_y)
+                    (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                    (!on_y_face || (domlo_y <= jj && jj <= domhi_y)))
                 {
                     int a_ind_eb  = a_ind + 9;
                     AMREX_ASSERT(9<= a_ind_eb && a_ind_eb <= 17);
@@ -734,8 +734,8 @@ Real grad_y_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                 Amatrix(a_ind,5) = Amatrix(a_ind,2) * Amatrix(a_ind,2);
 
                 if (flag(ii,jj,k).isSingleValued() &&
-                    domlo_x <= ii && ii <= domhi_x &&
-                    domlo_y <= jj && jj <= domhi_y)
+                    (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) &&
+                    (!on_y_face || (domlo_y <= jj && jj <= domhi_y)))
                 {
 
                     int a_ind_eb  = a_ind + 9;
@@ -865,7 +865,7 @@ Real grad_eb_of_phi_on_centroids_extdir(int i,int j,int k,int n,
 
                 // Include information from the EB unless it is outside the domain
                 if (flag(i,j,k).isConnected((ii-i),(jj-j),0) && flag(ii,jj,k).isSingleValued() &&
-                    domlo_x <= ii && ii <= domhi_x && domlo_y <= jj && jj <= domhi_y)
+                    (!on_x_face || (domlo_x <= ii && ii <= domhi_x)) && (!on_y_face || (domlo_y <= jj && jj <= domhi_y)))
                 {
                     Amatrix(a_ind+9,0) = 1.0;
                     Amatrix(a_ind+9,1) = x_off + bcent(ii,jj,k,0) - bcent(i,j,k,0);
