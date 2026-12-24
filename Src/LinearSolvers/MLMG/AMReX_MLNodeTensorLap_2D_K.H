@@ -127,7 +127,9 @@ void mlndtslap_fill_ijmatrix_cpu (Box const& ndbx,
                                   Array4<AlgGid const> const& gid,
                                   Array4<int const> const& lid,
                                   AlgInt* const ncols, AlgInt* const cols, Real* const mat, // NOLINT(readability-non-const-parameter)
-                                  GpuArray<Real,3> const& s) noexcept
+                                  GpuArray<Real,3> const& s,
+                                  GpuArray<int,2> const& neumann_lo,
+                                  GpuArray<int,2> const& neumann_hi) noexcept
 {
     constexpr auto gidmax = std::numeric_limits<AlgGid>::max();
     AlgInt nelems = 0;
@@ -135,57 +137,65 @@ void mlndtslap_fill_ijmatrix_cpu (Box const& ndbx,
     {
         if (lid(i,j,k) >= 0)
         {
+            // On Neumann/inflow faces Fapply mirrors the ghost nodes. Fold them
+            // in and halve the row per face, as fillRHS does to the rhs.
+            bool const mx = (i == neumann_lo[0]) || (i == neumann_hi[0]);
+            bool const my = (j == neumann_lo[1]) || (j == neumann_hi[1]);
+            Real const fac = (mx ? Real(0.5) : Real(1.)) * (my ? Real(0.5) : Real(1.));
+            Real const sx = fac * (mx ? Real(2.)*s[0] : s[0]);
+            Real const sy = fac * (my ? Real(2.)*s[2] : s[2]);
+            Real const sxy = (mx || my) ? Real(0.) : fac*(Real(0.5)*s[1]);
             AlgInt nelems_old = nelems;
 
             cols[nelems] = gid(i,j,k);
-            mat[nelems] = Real(-2.)*(s[0]+s[2]);
+            mat[nelems] = fac*(Real(-2.)*(s[0]+s[2]));
             ++nelems;
 
             if                (gid(i-1,j-1,k) < gidmax) {
                 cols[nelems] = gid(i-1,j-1,k);
-                mat[nelems] = Real(0.5)*s[1];
+                mat[nelems] = sxy;
                 ++nelems;
             }
 
             if                (gid(i,j-1,k) < gidmax) {
                 cols[nelems] = gid(i,j-1,k);
-                mat[nelems] = s[2];
+                mat[nelems] = sy;
                 ++nelems;
             }
 
             if                (gid(i+1,j-1,k) < gidmax) {
                 cols[nelems] = gid(i+1,j-1,k);
-                mat[nelems] = Real(-0.5)*s[1];
+                mat[nelems] = -sxy;
                 ++nelems;
             }
 
             if                (gid(i-1,j,k) < gidmax) {
                 cols[nelems] = gid(i-1,j,k);
-                mat[nelems] = s[0];
+                mat[nelems] = sx;
                 ++nelems;
             }
 
             if                (gid(i+1,j,k) < gidmax) {
                 cols[nelems] = gid(i+1,j,k);
-                mat[nelems] = s[0];
+                mat[nelems] = sx;
                 ++nelems;
             }
 
             if                (gid(i-1,j+1,k) < gidmax) {
                 cols[nelems] = gid(i-1,j+1,k);
-                mat[nelems] = Real(-0.5)*s[1];
+                mat[nelems] = -sxy;
                 ++nelems;
             }
 
             if                (gid(i,j+1,k) < gidmax) {
                 cols[nelems] = gid(i,j+1,k);
-                mat[nelems] = s[2];
+                mat[nelems] = sy;
                 ++nelems;
             }
 
             if                (gid(i+1,j+1,k) < gidmax) {
                 cols[nelems] = gid(i+1,j+1,k);
-                mat[nelems] = Real(0.5)*s[1];
+                mat[nelems] = sxy;
                 ++nelems;
             }
 
@@ -202,15 +212,25 @@ void mlndtslap_fill_ijmatrix_gpu (const int ps, const int i, const int j, const 
                                   Array4<AlgGid const> const& gid,
                                   Array4<int const> const& lid,
                                   AlgInt* const ncols, AlgInt* const cols, Real* const mat,
-                                  GpuArray<Real,3> const& s) noexcept
+                                  GpuArray<Real,3> const& s,
+                                  GpuArray<int,2> const& neumann_lo,
+                                  GpuArray<int,2> const& neumann_hi) noexcept
 {
     if (lid(i,j,k) >= 0)
     {
+        // On Neumann/inflow faces Fapply mirrors the ghost nodes. Fold them
+        // in and halve the row per face, as fillRHS does to the rhs.
+        bool const mx = (i == neumann_lo[0]) || (i == neumann_hi[0]);
+        bool const my = (j == neumann_lo[1]) || (j == neumann_hi[1]);
+        Real const fac = (mx ? Real(0.5) : Real(1.)) * (my ? Real(0.5) : Real(1.));
+        Real const sx = fac * (mx ? Real(2.)*s[0] : s[0]);
+        Real const sy = fac * (my ? Real(2.)*s[2] : s[2]);
+        Real const sxy = (mx || my) ? Real(0.) : fac*(Real(0.5)*s[1]);
         constexpr auto gidmax = std::numeric_limits<AlgGid>::max();
 
         if (offset == 0) {
             cols[ps] = gid(i,j,k);
-            mat[ps] = Real(-2.)*(s[0]+s[2]);
+            mat[ps] = fac*(Real(-2.)*(s[0]+s[2]));
             int nc = 1;
             if (gid(i-1,j-1,k) < gidmax) { ++nc; }
             if (gid(i  ,j-1,k) < gidmax) { ++nc; }
@@ -224,35 +244,35 @@ void mlndtslap_fill_ijmatrix_gpu (const int ps, const int i, const int j, const 
         }
         else if (offset == 1 && gid(i-1,j-1,k) < gidmax) {
             cols[ps] =          gid(i-1,j-1,k);
-            mat[ps] = Real(0.5)*s[1];
+            mat[ps] = sxy;
         }
         else if (offset == 2 && gid(i  ,j-1,k) < gidmax) {
             cols[ps] =          gid(i  ,j-1,k);
-            mat[ps] = s[2];
+            mat[ps] = sy;
         }
         else if (offset == 3 && gid(i+1,j-1,k) < gidmax) {
             cols[ps] =          gid(i+1,j-1,k);
-            mat[ps] = Real(-0.5)*s[1];
+            mat[ps] = -sxy;
         }
         else if (offset == 4 && gid(i-1,j  ,k) < gidmax) {
             cols[ps] =          gid(i-1,j  ,k);
-            mat[ps] = s[0];
+            mat[ps] = sx;
         }
         else if (offset == 5 && gid(i+1,j  ,k) < gidmax) {
             cols[ps] =          gid(i+1,j  ,k);
-            mat[ps] = s[0];
+            mat[ps] = sx;
         }
         else if (offset == 6 && gid(i-1,j+1,k) < gidmax) {
             cols[ps] =          gid(i-1,j+1,k);
-            mat[ps] = Real(-0.5)*s[1];
+            mat[ps] = -sxy;
         }
         else if (offset == 7 && gid(i  ,j+1,k) < gidmax) {
             cols[ps] =          gid(i  ,j+1,k);
-            mat[ps] = s[2];
+            mat[ps] = sy;
         }
         else if (offset == 8 && gid(i+1,j+1,k) < gidmax) {
             cols[ps] =          gid(i+1,j+1,k);
-            mat[ps] = Real(0.5)*s[1];
+            mat[ps] = sxy;
         }
     }
 }
