@@ -66,12 +66,12 @@ struct HypMLABecLapEBFill
  * \brief How MLEBABecLap::applyBC (MLCellLinOp's for a regular fab, maxorder
  * 3) fills ghost cell g of the box.
  *
- * MLEBABecLap does not fill a cell outside two faces whose inner cell in
- * either direction is off the level's grids (a convex corner of the grids
- * at the coarse/fine boundary, an edge or a vertex in 3D; outside a physical
- * boundary and the coarse/fine boundary; a domain corner); MLMG then uses
- * the solution's ghost value, whatever it holds.  The composite operator
- * fills such a cell at the lowest order: outside two coarse/fine faces with
+ * A cell outside two faces whose inner cell in either direction is off the
+ * level's grids (a convex corner of the grids at the coarse/fine boundary, an
+ * edge or a vertex in 3D; outside a physical boundary and the coarse/fine
+ * boundary; a domain corner) is filled by MLEBABecLap::applyEdgeBC with a
+ * linear extrapolation.  The composite operator fills such a cell at the
+ * lowest order: outside two coarse/fine faces with
  * the coarse interpolation at the face, and at a physical boundary through
  * the physical face with the boundary value, or for Neumann the inner cell,
  * itself a ghost cell (c[1] applies to it); the physical face has priority

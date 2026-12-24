@@ -1153,6 +1153,73 @@ void mllinop_apply_innu_zhi (int i, int j, int k,
 
 #ifdef AMREX_USE_EB
 
+/**
+ * \brief Weights for filling ghost cell \p g outside two or three faces of the grids.
+ *
+ * phi(g) is the sum of w[d]*phi(g-o[d]*e_d) + wb[d]*(boundary value of the face
+ * in direction d) over the directions with nonzero \p o, which points outward.
+ * A Neumann face is used alone. Otherwise, it is the average of linear
+ * extrapolations through the faces.
+ *
+ * The boundary value may not be set at g, so it is extrapolated along the face
+ * from the grids. Faces for which this is not possible, because the EB covers the
+ * face next to g, are used only if there are no others.
+ *
+ * \p bcl is the boundary location over dx, \p len the length of the box, and
+ * \p on_grids(cell) tells if a cell is on the grids.
+ */
+template <typename F>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+void mlebabeclap_edge_weights (IntVect const& g, IntVect const& o, IntVect const& len,
+                               F const& on_grids,
+                               GpuArray<Array4<Real const>,AMREX_SPACEDIM> const& area,
+                               GpuArray<int,AMREX_SPACEDIM> const& bct,
+                               GpuArray<Real,AMREX_SPACEDIM> const& bcl,
+                               GpuArray<Real,AMREX_SPACEDIM>& w,
+                               GpuArray<Real,AMREX_SPACEDIM>& wb,
+                               GpuArray<bool,AMREX_SPACEDIM>& extrap) noexcept
+{
+    int nfaces = 0;
+    int nextrap = 0;
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        w[d] = wb[d] = Real(0.0);
+        extrap[d] = (o[d] != 0);
+        if (o[d] == 0) { continue; }
+        ++nfaces;
+        if (bct[d] == AMREX_LO_REFLECT_ODD) { ++nextrap; continue; }
+        IntVect p = g; // next to the grids
+        for (int t = 0; t < AMREX_SPACEDIM; ++t) {
+            if (t != d) { p[t] -= o[t]; }
+        }
+        for (int t = 0; t < AMREX_SPACEDIM; ++t) {
+            if (t == d || o[t] == 0) { continue; }
+            IntVect q = p;
+            q[t] -= o[t];
+            IntVect f = q;
+            if (o[d] < 0) { f[d] += 1; }
+            extrap[d] = extrap[d] && len[t] > 1 && !on_grids(q) && area[d](f) > Real(0.0);
+        }
+        if (extrap[d]) { ++nextrap; }
+    }
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        if (o[d] != 0 && bct[d] == AMREX_LO_NEUMANN) {
+            w[d] = Real(1.0);
+            return;
+        }
+    }
+    Real const fac = Real(1.0)/Real((nextrap > 0) ? nextrap : nfaces);
+    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+        if (o[d] == 0 || (nextrap > 0 && !extrap[d])) { continue; }
+        if (bct[d] == AMREX_LO_REFLECT_ODD) {
+            w[d] = -fac;
+        } else {
+            Real const c = Real(1.0)/(Real(0.5)+bcl[d]);
+            w[d] = fac*(Real(1.0)-c);
+            wb[d] = fac*c;
+        }
+    }
+}
+
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Real get_dx_eb (Real kappa) noexcept {
     return amrex::max(Real(0.3),(kappa*kappa-Real(0.25))/(Real(2.0)*kappa));

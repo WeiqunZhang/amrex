@@ -18,6 +18,7 @@ namespace amrex {
 
 template <typename T>
 struct MLMGABCEBTag;
+struct MLEBABecLapEdgeTag;
 
 // (alpha * a - beta * (del dot b grad)) phi
 
@@ -249,6 +250,10 @@ public:
     //! Apply the discrete operator to \p in on (\p amrlev,\p mglev) and store the result in \p out.
     void apply (int amrlev, int mglev, MultiFab& out, MultiFab& in, BCMode bc_mode,
                         StateMode s_mode, const MLMGBndry* bndry=nullptr) const override;
+    //! Fill the ghost cells outside two or three faces of the grids that the EB
+    //! Dirichlet stencil may use. The other ghost cells must have been filled.
+    void applyEdgeBC (int amrlev, int mglev, MultiFab& in, BCMode bc_mode,
+                      const MLMGBndry* bndry) const;
     //! Compute `resid = b - A(in)` in one pass.
     void applyResidual (int amrlev, int mglev, MultiFab& resid, MultiFab& in, const MultiFab& b,
                         BCMode bc_mode, StateMode s_mode,
@@ -414,6 +419,14 @@ protected:
 
     mutable Vector<Vector<TagVector<MLMGABCEBTag<RT>>>> m_eb_bc_tags;
 
+    // For applyEdgeBC, built on demand
+    struct EdgeTags {
+        bool defined = false;
+        Vector<MLEBABecLapEdgeTag> host;
+        TagVector<MLEBABecLapEdgeTag> device;
+    };
+    mutable Vector<Vector<EdgeTags>> m_eb_edge_tags;
+
 private:
 
     bool m_needs_update = true;
@@ -436,6 +449,22 @@ struct MLMGABCEBTag {
     int dir;
     int is_eb;
     int side;
+    int local_index;
+
+    [[nodiscard]] AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    amrex::Box const& box() const noexcept { return bx; }
+};
+
+//! Ghost cells \p bx outside the grown box's faces given by the nonzero \p o
+struct MLEBABecLapEdgeTag {
+    amrex::Array4<int const> mask;
+    amrex::GpuArray<amrex::Array4<amrex::Real const>,AMREX_SPACEDIM> area;
+    amrex::GpuArray<int,AMREX_SPACEDIM> bct;
+    amrex::GpuArray<amrex::Real,AMREX_SPACEDIM> bcl; // over dx
+    amrex::Box bx;
+    amrex::IntVect o;
+    amrex::IntVect len;
+    int comp;
     int local_index;
 
     [[nodiscard]] AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
