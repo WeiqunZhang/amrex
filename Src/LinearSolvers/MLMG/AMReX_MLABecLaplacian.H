@@ -681,6 +681,9 @@ void applyRobinBCTermsCoeffs (LP& linop)
             linop.m_a_coeffs[amrlev][mglev].setVal(RT(0.0));
         }
 
+        Array<typename LP::MFType,AMREX_SPACEDIM> bcoef_tmp;
+        auto const& bcoef = linop.getDomainBCBCoeffs(amrlev, bcoef_tmp);
+
         MFItInfo mfi_info;
         if (Gpu::notInLaunchRegion()) { mfi_info.SetDynamic(true); }
 
@@ -692,7 +695,7 @@ void applyRobinBCTermsCoeffs (LP& linop)
             const Box& vbx = mfi.validbox();
             auto const& afab = linop.m_a_coeffs[amrlev][mglev].array(mfi);
             for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-                auto const& bfab = linop.m_b_coeffs[amrlev][mglev][idim].const_array(mfi);
+                auto const& bfab = bcoef[idim]->const_array(mfi);
                 const Box& blo = amrex::adjCellLo(vbx,idim);
                 const Box& bhi = amrex::adjCellHi(vbx,idim);
                 bool outside_domain_lo = !(domain.contains(blo));
