@@ -334,6 +334,19 @@ void  cholsol_for_eb(Array2D<Real,0,53,0,9>& Amatrix, Array1D<Real,0,9>& b)
     }
 }
 
+// Is (ii,jj,kk) connected to either of the two cells that share the face of (i,j,k)
+// in direction dir? This keeps out cells on the other side of a thin wall.
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+bool ls_connected_to_face (int dir, int i, int j, int k, int ii, int jj, int kk,
+                           Array4<EBCellFlag const> const& flag) noexcept
+{
+    const int di = ii-i, dj = jj-j, dk = kk-k;
+    const int ei = (dir == 0), ej = (dir == 1), ek = (dir == 2);
+    const int dn = ei*di + ej*dj + ek*dk; // -2 to 1
+    return (dn >= -1 && flag(i,j,k).isConnected(di,dj,dk))
+        || (dn <=  0 && flag(i-ei,j-ej,k-ek).isConnected(di+ei,dj+ej,dk+ek));
+}
+
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 Real grad_x_of_phi_on_centroids(int i,int j,int k,int n,
                                 Array4<Real const> const& phi,
@@ -360,7 +373,8 @@ Real grad_x_of_phi_on_centroids(int i,int j,int k,int n,
     for (int ii = i-1; ii <= i; ii++) { // Normal to face
         for (int kk = k-1; kk <= k+1; kk++) {  // Tangential to face
             for (int jj = j-1; jj <= j+1; jj++) {  // Tangential to face
-                if (!flag(ii,jj,kk).isCovered())
+                if (!flag(ii,jj,kk).isCovered() &&
+                    ls_connected_to_face(0,i,j,k,ii,jj,kk,flag))
                 {
                     int a_ind  = (jj-(j-1)) + 3*(kk-(k-1)) + 9*(ii-(i-1));
 
@@ -450,7 +464,8 @@ Real grad_y_of_phi_on_centroids(int i,int j,int k,int n,
     for (int jj = j-1; jj <= j; jj++) { // Normal to face
         for (int kk = k-1; kk <= k+1; kk++) {  // Tangential to face
             for (int ii = i-1; ii <= i+1; ii++) {  // Tangential to face
-                if (!flag(ii,jj,kk).isCovered())
+                if (!flag(ii,jj,kk).isCovered() &&
+                    ls_connected_to_face(1,i,j,k,ii,jj,kk,flag))
                 {
                     int a_ind  = (ii-(i-1)) + 3*(kk-(k-1)) + 9*(jj-(j-1));
 
@@ -542,7 +557,8 @@ Real grad_z_of_phi_on_centroids(int i,int j,int k,int n,
         for (int jj = j-1; jj <= j+1; jj++) {  // Tangential to face
             for (int ii = i-1; ii <= i+1; ii++)  // Tangential to face
             {
-                if (!flag(ii,jj,kk).isCovered())
+                if (!flag(ii,jj,kk).isCovered() &&
+                    ls_connected_to_face(2,i,j,k,ii,jj,kk,flag))
                 {
                     int a_ind  = (ii-(i-1)) + 3*(jj-(j-1)) + 9*(kk-(k-1));
 
@@ -757,7 +773,8 @@ Real grad_x_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                     continue;
                 }
 
-                if (!flag(ii,jj,kk).isCovered())
+                if (!flag(ii,jj,kk).isCovered() &&
+                    ls_connected_to_face(0,i,j,k,ii,jj,kk,flag))
                 {
 
                     int a_ind  = (jj-(j-1)) + 3*(kk-(k-1)) + 9*(ii-(i-im));
@@ -914,7 +931,8 @@ Real grad_y_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                     continue;
                 }
 
-                if (!flag(ii,jj,kk).isCovered())
+                if (!flag(ii,jj,kk).isCovered() &&
+                    ls_connected_to_face(1,i,j,k,ii,jj,kk,flag))
                 {
                     int a_ind  = (ii-(i-1)) + 3*(kk-(k-1)) + 9*(jj-(j-jm));
 
@@ -1071,7 +1089,8 @@ Real grad_z_of_phi_on_centroids_extdir(int i,int j,int k,int n,
                     continue;
                 }
 
-                if (!flag(ii,jj,kk).isCovered())
+                if (!flag(ii,jj,kk).isCovered() &&
+                    ls_connected_to_face(2,i,j,k,ii,jj,kk,flag))
                 {
                     int a_ind  = (ii-(i-1)) + 3*(jj-(j-1)) + 9*(kk-(k-km));
 

@@ -132,6 +132,16 @@ int main (int argc, char* argv[])
                        apply_op(AMREX_D_PICK("", "0.7*x+y-0.2", "0.7*x+y+0.4*z-0.4"),
                                 "1+2*x-3*y+1.5*z", "0", n_cell, false));
 
+        // A wall thinner than a cell, with different fields on the two sides
+        const std::string xyz[] = {"x", "y", "z"};
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            std::string const& a = xyz[d];
+            std::string const& b = xyz[(d+1)%AMREX_SPACEDIM];
+            nfail += check("thin wall normal to " + a,
+                           apply_op(h+"-abs("+a+"-0.5)", "if("+a+"<0.5,"+b+",2*"+b+"^2)",
+                                    "if("+a+"<0.5,0,-4)", n_cell, false));
+        }
+
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(nfail == 0, "EBPhiOnCentroid test failed");
     }
     amrex::Finalize();
