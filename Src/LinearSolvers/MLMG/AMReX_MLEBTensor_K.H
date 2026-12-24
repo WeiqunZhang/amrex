@@ -1,6 +1,8 @@
 #ifndef AMREX_MLEBTENSOR_K_H_
 #define AMREX_MLEBTENSOR_K_H_
 #include <AMReX_Config.H>
+#include <AMReX_BoundCond.H>
+#include <AMReX_LO_BCTYPES.H>
 
 #include <AMReX_FArrayBox.H>
 

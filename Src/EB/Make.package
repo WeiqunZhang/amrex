@@ -52,6 +52,7 @@ CEXE_headers += AMReX_EB_StateRedistSlopeLimiter_K.H
 CEXE_headers += AMReX_EB_StateRedistTracker_K.H
 CEXE_headers += AMReX_EB_Slopes_$(DIM)D_K.H
 CEXE_headers += AMReX_EB_Slopes_K.H
+CEXE_headers += AMReX_EB_LeastSquares_$(DIM)D_K.H
 
 CEXE_headers += AMReX_EB2_IF_AllRegular.H
 CEXE_headers += AMReX_EB2_IF_Box.H

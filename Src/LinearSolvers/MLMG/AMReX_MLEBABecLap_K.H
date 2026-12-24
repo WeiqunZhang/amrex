@@ -5,6 +5,7 @@
 #include <AMReX_MLLinOp_K.H>
 
 #include <AMReX_EBCellFlag.H>
+#include <AMReX_EBData.H>
 
 #if (AMREX_SPACEDIM == 2)
 #include <AMReX_MLEBABecLap_2D_K.H>
