@@ -744,8 +744,10 @@ Real grad_x_of_phi_on_centroids_extdir(int i,int j,int k,int n,
         }
     }
 
-    const int im = (i > domhi_x) ? 2 : 1;
-    const int ip = 2 - im;
+    // Use the two cells of the face, plus a third one only at a domain face. The
+    // boxes on both sides of a face then use the same stencil.
+    const int im = (on_x_face && i > domhi_x) ? 2 : 1;
+    const int ip = (on_x_face && i <= domlo_x) ? 1 : 0;
 
     //  Columns 0-3: [e x y z]
     for (int ii = i-im; ii <= i+ip; ii++) { // Normal to face
@@ -902,8 +904,10 @@ Real grad_y_of_phi_on_centroids_extdir(int i,int j,int k,int n,
         }
     }
 
-    const int jm = (j > domhi_y) ? 2 : 1;
-    const int jp = 2 - jm;
+    // Use the two cells of the face, plus a third one only at a domain face. The
+    // boxes on both sides of a face then use the same stencil.
+    const int jm = (on_y_face && j > domhi_y) ? 2 : 1;
+    const int jp = (on_y_face && j <= domlo_y) ? 1 : 0;
 
     //  Columns 0-2: [e x y]
     for (int jj = j-jm; jj <= j+jp; jj++) { // Normal to face
@@ -1059,8 +1063,10 @@ Real grad_z_of_phi_on_centroids_extdir(int i,int j,int k,int n,
         }
     }
 
-    const int km = (k > domhi_z) ? 2 : 1;
-    const int kp = 2 - km;
+    // Use the two cells of the face, plus a third one only at a domain face. The
+    // boxes on both sides of a face then use the same stencil.
+    const int km = (on_z_face && k > domhi_z) ? 2 : 1;
+    const int kp = (on_z_face && k <= domlo_z) ? 1 : 0;
 
     //  Columns 0-3: [e x y z]
     for (int kk = k-km; kk <= k+kp; kk++) // Normal to face

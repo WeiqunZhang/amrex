@@ -142,6 +142,16 @@ int main (int argc, char* argv[])
                                     "if("+a+"<0.5,0,-4)", n_cell, false));
         }
 
+        // The result must not depend on the grids
+        {
+            const std::string eb = AMREX_D_PICK("", "0.42-(0.3*x+y)", "0.42-(0.3*x+y+0.4*z)");
+            const std::string f = "8*sin(3*x+1)*cos(2*y)*cos(z)";
+            MultiFab a = apply_op(eb, f, "0", n_cell, false);
+            MultiFab b = apply_op(eb, f, "0", 4, false);
+            MultiFab::Subtract(a, b, 0, 0, 1, 0);
+            nfail += check("small grids", a);
+        }
+
         AMREX_ALWAYS_ASSERT_WITH_MESSAGE(nfail == 0, "EBPhiOnCentroid test failed");
     }
     amrex::Finalize();
