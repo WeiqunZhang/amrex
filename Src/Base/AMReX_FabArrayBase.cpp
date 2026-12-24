@@ -2180,14 +2180,29 @@ FabArrayBase::PolarB::define (const FabArrayBase& fa)
                                                                     m_domain.length(1)+m_ngrow[1],
                                                                     0)})};
 
-    auto const convert = NonLocalBC::PolarFn{.Lx = m_domain.length(0), .Ly = m_domain.length(1)};
-    auto const convert_corner = NonLocalBC::PolarFn2{.Lx = m_domain.length(0),
-                                                     .Ly = m_domain.length(1)};
+    // Map domain_dst[n] to its source, and back. This cannot be inferred from
+    // the indices if there are more ghost cells than half of the domain.
+    auto const reflect_x = [&] (Box const& b, int n)
+    {
+        int const s = (n == 0 || n == 1 || n == 4 || n == 5) ? -1 : 2*m_domain.length(0)-1;
+        Box r = b;
+        r.setSmall(0, s-b.bigEnd(0));
+        r.setBig(0, s-b.smallEnd(0));
+        return r;
+    };
+    auto const dst_to_src = [&] (Box const& b, int n)
+    {
+        return reflect_x(b,n).shift(1, (n%2 == 0) ? ymid : -ymid);
+    };
+    auto const src_to_dst = [&] (Box const& b, int n)
+    {
+        return reflect_x(b,n).shift(1, (n%2 == 0) ? -ymid : ymid);
+    };
 
-    Array<Box,8> const domain_src{convert(domain_dst[0]), convert(domain_dst[1]),
-                                  convert(domain_dst[2]), convert(domain_dst[3]),
-                                  convert_corner(domain_dst[4]), convert_corner(domain_dst[5]),
-                                  convert_corner(domain_dst[6]), convert_corner(domain_dst[7])};
+    Array<Box,8> domain_src;
+    for (int n = 0; n < 8; ++n) {
+        domain_src[n] = dst_to_src(domain_dst[n], n);
+    }
 
     auto& send_tags = *m_SndTags;
 
@@ -2207,7 +2222,7 @@ FabArrayBase::PolarB::define (const FabArrayBase& fa)
         for (int n = 0; n < 8; ++n) {
             Box const src_box = gbx & domain_src[n];
             if (src_box.ok()) {
-                Box const dst_box = (n<4) ? convert(src_box) : convert_corner(src_box);
+                Box const dst_box = src_to_dst(src_box, n);
                 ba.intersections(dst_box, isects, false, m_ngrow);
                 for (auto const& is : isects) {
                     const int   krcv = is.first;
@@ -2215,7 +2230,7 @@ FabArrayBase::PolarB::define (const FabArrayBase& fa)
                     const int dst_owner = dm[krcv];
                     if (dst_owner != myproc) // local copy will be dealt with later
                     {
-                        Box const bxsnd = (n<4) ? convert(bxrcv) : convert_corner(bxrcv);
+                        Box const bxsnd = dst_to_src(bxrcv, n);
                         send_tags[dst_owner].emplace_back(bxrcv, bxsnd, krcv, ksnd);
                     }
                 }
@@ -2233,7 +2248,7 @@ FabArrayBase::PolarB::define (const FabArrayBase& fa)
         for (int n = 0; n < 8; ++n) {
             Box const dst_box = gbx & domain_dst[n];
             if (dst_box.ok()) {
-                Box const src_box = (n<4) ? convert(dst_box) : convert_corner(dst_box);
+                Box const src_box = dst_to_src(dst_box, n);
                 ba.intersections(src_box, isects);
                 for (auto const& is : isects) {
                     const int ksnd = is.first;
@@ -2248,7 +2263,7 @@ FabArrayBase::PolarB::define (const FabArrayBase& fa)
                     }
 #endif
                     bxsnd &= src_box;
-                    const Box bxrcv = (n<4) ? convert(bxsnd) : convert_corner(bxsnd);
+                    const Box bxrcv = src_to_dst(bxsnd, n);
                     const int src_owner = dm[ksnd];
                     FabArrayBase::CopyComTag cct(bxrcv, bxsnd, krcv, ksnd);
                     if (src_owner == myproc) {

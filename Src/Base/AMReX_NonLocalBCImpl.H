@@ -894,6 +894,7 @@ FillPolar (FabArray<FAB>& mf, int scomp, int ncomp, IntVect const& nghost, Box c
     AMREX_ASSERT(mf.is_cell_centered());
     AMREX_ASSERT(scomp < mf.nComp() && scomp+ncomp <= mf.nComp());
     AMREX_ASSERT(nghost.allLE(mf.nGrowVect()));
+    AMREX_ASSERT(nghost[0] <= domain.length(0) && 2*nghost[1] <= domain.length(1));
 
     if (nghost[0] <= 0) { return; }
 
