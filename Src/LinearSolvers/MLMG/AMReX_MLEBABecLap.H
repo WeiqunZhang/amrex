@@ -230,7 +230,8 @@ public:
     int getNComp () const override { return m_ncomp; }
 
     bool needsUpdate () const override {
-        return (m_needs_update || MLCellABecLap::needsUpdate());
+        return (m_needs_update || m_acoef_changed || m_scalars_changed ||
+                MLCellABecLap::needsUpdate());
     }
     void update () override;
 
@@ -295,9 +296,11 @@ public:
         return std::unique_ptr<MLLinOp>{};
     }
 
+    //! Average \p a and, if \p average_b is true, \p b and \p b_eb down the MG levels of an AMR level.
     void averageDownCoeffsSameAmrLevel (int amrlev, Vector<MultiFab>& a,
                                         Vector<Array<MultiFab,AMREX_SPACEDIM> >& b,
-                                        const Vector<MultiFab*>& b_eb);
+                                        const Vector<MultiFab*>& b_eb,
+                                        bool average_b = true);
 
     /**
      * \brief Restrict fine-grid data onto coarse storage.
@@ -402,12 +405,13 @@ public: // for cuda
                            Real const* beta_vals);
 protected:
 
-    //! Average coefficients down across all AMR and MG levels.
-    void averageDownCoeffs ();
+    //! Average coefficients (`b` only if \p average_b is true) down across all AMR and MG levels.
+    void averageDownCoeffs (bool average_b = true);
     //! Average inhomogeneous EB Dirichlet values down across AMR levels.
     void averageDownEBPhi ();
-    //! Average coefficients from fine AMR level \p flev to coarse AMR level \p flev-1.
-    void averageDownCoeffsToCoarseAmrLevel (int flev);
+    //! Average coefficients (`b` only if \p average_b is true) from fine AMR level \p flev to coarse
+    //! AMR level \p flev-1.
+    void averageDownCoeffsToCoarseAmrLevel (int flev, bool average_b = true);
 
     // Robin BC modifies alpha, which has only one component.
     [[nodiscard]] bool supportRobinBC () const noexcept override { return getNComp() == 1; }
@@ -416,7 +420,11 @@ protected:
 
 private:
 
+    // m_needs_update: b or EB data changed.  Changing only a or only the
+    // scalars does not re-average b.
     bool m_needs_update = true;
+    bool m_acoef_changed = false;
+    bool m_scalars_changed = false;
 
     void define_ab_coeffs ();
 };
