@@ -729,42 +729,125 @@ MLABecLapDriftT<MF>::boundaryDrift (int amrlev) const
     // The max per component, at offset nv*n
     enum { bnd_c = 0, neumann_in, all_c, nv };
     Vector<RT> bmax(nv*ncomp, RT(0.0));
-    for (int n = 0; n < ncomp; ++n) {
-        ReduceOps<ReduceOpMax, ReduceOpMax> reduce_op;
-        ReduceData<RT, RT> reduce_data(reduce_op);
-        using ReduceTuple = typename decltype(reduce_data)::Type;
-        for (MFIter mfi(this->m_a_coeffs[amrlev][0]); mfi.isValid(); ++mfi) {
-            Box const& vbox = mfi.validbox();
+
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion()) {
+        GpuArray<MultiArray4<RT const>,AMREX_SPACEDIM> cma;
+        GpuArray<MultiArray4<int const>,2*AMREX_SPACEDIM> mma;
+        for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+            cma[idim] = m_c_coeffs[amrlev][0][idim].const_arrays();
+        }
+        for (OrientationIter oit; oit; ++oit) {
+            mma[int(oit())] = maskvals[oit()].const_arrays();
+        }
+
+        // Per component, bit int(ori) is set if the domain face is Neumann
+        Vector<int> neumann_faces(ncomp, 0);
+        for (int n = 0; n < ncomp; ++n) {
             for (OrientationIter oit; oit; ++oit) {
                 Orientation const ori = oit();
-                int const idim = ori.coordDir();
-                auto const& c = m_c_coeffs[amrlev][0][idim].const_array(mfi);
-                auto const& mask = maskvals[ori].const_array(mfi);
-                // The outside cell of a face, and the sign of the inflow
-                IntVect const out = ori.isLow() ? -IntVect::TheDimensionVector(idim) : IntVect(0);
-                RT const sign = ori.isLow() ? RT(1.0) : RT(-1.0);
-                bool const domain_neumann = (ori.isLow() ? this->m_lobc : this->m_hibc)[n][idim]
-                    == LinOpBCType::Neumann;
-                reduce_op.eval(ori.isLow() ? amrex::bdryLo(vbox, idim) : amrex::bdryHi(vbox, idim),
-                               reduce_data,
-                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
-                {
-                    amrex::ignore_unused(j,k);
-                    IntVect const iv(AMREX_D_DECL(i,j,k));
-                    int const m = mask(iv+out);
-                    if (m == BndryData::covered) { return {RT(0.0), RT(0.0)}; }
-                    bool const neumann = (m == BndryData::outside_domain) ? domain_neumann
-                                                                         : cf_neumann;
-                    return {std::abs(c(iv,n)), neumann ? sign*c(iv,n) : RT(0.0)};
-                });
+                if ((ori.isLow() ? this->m_lobc : this->m_hibc)[n][ori.coordDir()]
+                    == LinOpBCType::Neumann) {
+                    neumann_faces[n] |= (1 << int(ori));
+                }
             }
         }
-        auto const& v = reduce_data.value(reduce_op);
-        bmax[nv*n+bnd_c] = amrex::get<0>(v);
-        bmax[nv*n+neumann_in] = amrex::get<1>(v);
-        for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-            bmax[nv*n+all_c] = std::max(bmax[nv*n+all_c],
-                m_c_coeffs[amrlev][0][idim].norminf(n, 1, IntVect(0), true));
+
+        // One kernel over the cells for components comp0 to comp0+nc-1: the
+        // low faces of a cell, and its high faces on the high side of the box
+        auto reduce = [&] (int comp0, int nc, int neumann)
+        {
+            auto const& r = ParReducePerComp
+                (TypeList<ReduceOpMax,ReduceOpMax,ReduceOpMax>{}, TypeList<RT,RT,RT>{},
+                 this->m_a_coeffs[amrlev][0], IntVect(0), nc,
+                 [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int nn) noexcept
+                     -> GpuTuple<RT,RT,RT>
+                 {
+                     amrex::ignore_unused(j,k);
+                     int const n = comp0 + nn;
+                     IntVect const iv(AMREX_D_DECL(i,j,k));
+                     RT cbnd(0.0), inflow(0.0), cmax(0.0);
+                     for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                         auto const& c = cma[idim][box_no];
+                         // c has no ghost faces
+                         int const lo = c.begin[idim];
+                         int const hi = c.end[idim] - 2;
+                         for (int side = 0; side < 2; ++side) {
+                             bool const bndry = (side == 0) ? (iv[idim] == lo) : (iv[idim] == hi);
+                             if (side == 1 && !bndry) { continue; }
+                             IntVect const out = (side == 0) ? -IntVect::TheDimensionVector(idim)
+                                                             :  IntVect::TheDimensionVector(idim);
+                             RT const cf = c((side == 0) ? iv : iv+out, n);
+                             cmax = std::max(cmax, std::abs(cf));
+                             if (bndry) {
+                                 int const ori = side*AMREX_SPACEDIM + idim;
+                                 int const m = mma[ori][box_no](iv+out);
+                                 if (m != BndryData::covered) {
+                                     cbnd = std::max(cbnd, std::abs(cf));
+                                     bool const is_neumann = (m == BndryData::outside_domain)
+                                         ? bool((neumann >> ori) & 1) : cf_neumann;
+                                     // The inflow is c on the low side, -c on the high side
+                                     if (is_neumann) {
+                                         inflow = std::max(inflow, (side == 0) ? cf : -cf);
+                                     }
+                                 }
+                             }
+                         }
+                     }
+                     return {cbnd, inflow, cmax};
+                 });
+            for (int nn = 0; nn < nc; ++nn) {
+                int const n = comp0 + nn;
+                bmax[nv*n+bnd_c] = amrex::get<0>(r[nn]);
+                bmax[nv*n+neumann_in] = amrex::get<1>(r[nn]);
+                bmax[nv*n+all_c] = amrex::get<2>(r[nn]);
+            }
+        };
+        if (std::ranges::all_of(neumann_faces, [&] (int f) { return f == neumann_faces[0]; })) {
+            reduce(0, ncomp, neumann_faces[0]);
+        } else {
+            for (int n = 0; n < ncomp; ++n) { reduce(n, 1, neumann_faces[n]); }
+        }
+    } else
+#endif
+    {
+        for (int n = 0; n < ncomp; ++n) {
+            ReduceOps<ReduceOpMax, ReduceOpMax> reduce_op;
+            ReduceData<RT, RT> reduce_data(reduce_op);
+            using ReduceTuple = typename decltype(reduce_data)::Type;
+            for (MFIter mfi(this->m_a_coeffs[amrlev][0]); mfi.isValid(); ++mfi) {
+                Box const& vbox = mfi.validbox();
+                for (OrientationIter oit; oit; ++oit) {
+                    Orientation const ori = oit();
+                    int const idim = ori.coordDir();
+                    auto const& c = m_c_coeffs[amrlev][0][idim].const_array(mfi);
+                    auto const& mask = maskvals[ori].const_array(mfi);
+                    // The outside cell of a face, and the sign of the inflow
+                    IntVect const out = ori.isLow() ? -IntVect::TheDimensionVector(idim) : IntVect(0);
+                    RT const sign = ori.isLow() ? RT(1.0) : RT(-1.0);
+                    bool const domain_neumann = (ori.isLow() ? this->m_lobc : this->m_hibc)[n][idim]
+                        == LinOpBCType::Neumann;
+                    reduce_op.eval(ori.isLow() ? amrex::bdryLo(vbox, idim) : amrex::bdryHi(vbox, idim),
+                                   reduce_data,
+                    [=] AMREX_GPU_DEVICE (int i, int j, int k) -> ReduceTuple
+                    {
+                        amrex::ignore_unused(j,k);
+                        IntVect const iv(AMREX_D_DECL(i,j,k));
+                        int const m = mask(iv+out);
+                        if (m == BndryData::covered) { return {RT(0.0), RT(0.0)}; }
+                        bool const neumann = (m == BndryData::outside_domain) ? domain_neumann
+                                                                             : cf_neumann;
+                        return {std::abs(c(iv,n)), neumann ? sign*c(iv,n) : RT(0.0)};
+                    });
+                }
+            }
+            auto const& v = reduce_data.value(reduce_op);
+            bmax[nv*n+bnd_c] = amrex::get<0>(v);
+            bmax[nv*n+neumann_in] = amrex::get<1>(v);
+            for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                bmax[nv*n+all_c] = std::max(bmax[nv*n+all_c],
+                    m_c_coeffs[amrlev][0][idim].norminf(n, 1, IntVect(0), true));
+            }
         }
     }
     ParallelAllReduce::Max(bmax.data(), nv*ncomp, ParallelContext::CommunicatorSub());

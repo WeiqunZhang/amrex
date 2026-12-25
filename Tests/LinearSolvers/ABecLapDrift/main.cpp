@@ -258,6 +258,13 @@ int main (int argc, char* argv[])
             mlabec.setDriftCoeffs(lev, GetArrOfConstPtrs(ccoef[lev]));
         }
 
+        // The drift crosses the boundary of every level, except that of
+        // level 0 with walls
+        for (int lev = 0; lev < nlevels; ++lev) {
+            int const ncross = (cscalar == Real(0.0) || (wall_drift && lev == 0)) ? 0 : 1;
+            AMREX_ALWAYS_ASSERT(mlabec.boundaryDrift(lev) == ncross);
+        }
+
         MLMG mlmg(mlabec);
         mlmg.setVerbose(verbose);
         if (!use_gauss_seidel) { mlabec.setGaussSeidel(false); }
