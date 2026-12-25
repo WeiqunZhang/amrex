@@ -764,8 +764,11 @@ void OpenBCSolver::compute_potential (Gpu::DeviceVector<openbc::Moments> const& 
     int crse_ratio = m_coarsen_ratio;
     int nblocks = m_nblocks;
     openbc::Moments const* pmom = moments.data();
-    for (MFIter mfi(m_crse_grown_faces_phi); mfi.isValid(); ++mfi) {
-        Box const& b = mfi.validbox();
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+    for (MFIter mfi(m_crse_grown_faces_phi, TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        Box const& b = mfi.tilebox();
         Array4<Real> const& phi_arr = m_crse_grown_faces_phi.array(mfi);
 #if defined(AMREX_USE_GPU)
         const auto lo  = amrex::lbound(b);

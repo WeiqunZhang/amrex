@@ -129,6 +129,8 @@ private:
     R2C<T> m_r2c;
     cMF m_G_fft;
     std::unique_ptr<R2C<T>> m_r2c_green;
+    BoxArray m_rho_ba; // rho's BoxArray in the last solve
+    bool m_rho_covers_domain = false;
 };
 
 template <typename T>
@@ -391,8 +393,27 @@ void OpenBCSolver<T>::solve (MF& phi, MF const& rho)
     if (m_r2c.m_openbc_half) { shift[2] = m_nghost[2]; }
 #endif
 
+    if (rho.boxArray() != m_rho_ba) {
+        m_rho_ba = rho.boxArray();
+        m_rho_covers_domain = m_rho_ba.contains(m_domain);
+    }
+
     auto& inmf = m_r2c.m_rx;
-    inmf.setVal(T(0));
+    if (m_rho_covers_domain) {
+        // rho overwrites the domain, so zero only the rest.
+        Box const rho_region = amrex::shift(m_domain, shift);
+        for (MFIter mfi(inmf); mfi.isValid(); ++mfi) {
+            auto const& a = inmf.array(mfi);
+            for (auto const& zb : amrex::boxDiff(mfi.validbox(), rho_region)) {
+                amrex::ParallelForOMP(zb, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                {
+                    a(i,j,k) = T(0);
+                });
+            }
+        }
+    } else {
+        inmf.setVal(T(0));
+    }
     if (shift == IntVect(0)) {
         inmf.ParallelCopy(rho, 0, 0, 1);
     } else {
@@ -418,11 +439,12 @@ void OpenBCSolver<T>::solve (MF& phi, MF const& rho)
                          ? (gfab->box().length(2) == 1 &&
                             leng == (rhobox.length(0) * rhobox.length(1)))
                          : (leng == rhobox.numPts()));
+            bool const twod = m_info.twod_mode;
 #endif
             amrex::ParallelForOMP(rhobox.numPts(), [=] AMREX_GPU_DEVICE (Long i)
             {
 #if (AMREX_SPACEDIM == 3)
-                Long isrc = i % leng;
+                Long isrc = twod ? i % leng : i;
 #else
                 Long isrc = i;
 #endif
