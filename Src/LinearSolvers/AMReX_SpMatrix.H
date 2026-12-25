@@ -19,6 +19,7 @@
 #endif
 
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <type_traits>
@@ -56,6 +57,73 @@ struct CsrValid {
     bool b = true;
     explicit operator bool() const { return b; }
 };
+
+namespace detail {
+//! Vendor library state of a GPU SpMV, kept by SpMatrix for its diagonal
+//! block, whose arrays do not change after the split.
+struct SpMVCache {
+#if defined(AMREX_USE_CUDA)
+    cusparseHandle_t handle = nullptr;
+    cusparseSpMatDescr_t mat = nullptr;
+    cusparseDnVecDescr_t x = nullptr, y = nullptr;
+    void* buffer = nullptr;
+#elif defined(AMREX_USE_HIP)
+    rocsparse_handle handle = nullptr;
+    rocsparse_spmat_descr mat = nullptr;
+    rocsparse_dnvec_descr x = nullptr, y = nullptr;
+#  if (HIP_VERSION_MAJOR >= 7)
+    rocsparse_spmv_descr spmv = nullptr;
+#  endif
+    void* buffer = nullptr;
+    std::size_t buffer_size = 0;
+#elif defined(AMREX_USE_SYCL)
+    oneapi::mkl::sparse::matrix_handle_t mat = nullptr;
+#endif
+    SpMVCache () = default;
+    SpMVCache (SpMVCache const&) = delete;
+    SpMVCache (SpMVCache &&) = delete;
+    SpMVCache& operator= (SpMVCache const&) = delete;
+    SpMVCache& operator= (SpMVCache &&) = delete;
+    ~SpMVCache () {
+#ifdef AMREX_USE_GPU
+        // False after amrex::Finalize(): the streams are gone.
+        bool const live = Arena::IsInitialized();
+#endif
+#if defined(AMREX_USE_CUDA)
+        // cusparseDestroy defers the release of GPU resources, and the
+        // buffer is freed in stream order.
+        if (mat) { cusparseDestroySpMat(mat); }
+        if (x) { cusparseDestroyDnVec(x); }
+        if (y) { cusparseDestroyDnVec(y); }
+        if (handle) {
+            // Its last stream may be gone. nullptr is the default stream.
+            cusparseSetStream(handle, live ? Gpu::gpuStream() : nullptr);
+            cusparseDestroy(handle);
+        }
+        if (buffer) { The_Async_Arena()->free(buffer); }
+#elif defined(AMREX_USE_HIP)
+        if (handle) {
+            if (live) { Gpu::streamSynchronize(); }
+            // Its last stream may be gone. nullptr is the default stream.
+            rocsparse_set_stream(handle, live ? Gpu::gpuStream() : nullptr);
+        }
+#  if (HIP_VERSION_MAJOR >= 7)
+        if (spmv) { rocsparse_destroy_spmv_descr(spmv); }
+#  endif
+        if (mat) { rocsparse_destroy_spmat_descr(mat); }
+        if (x) { rocsparse_destroy_dnvec_descr(x); }
+        if (y) { rocsparse_destroy_dnvec_descr(y); }
+        if (handle) { rocsparse_destroy_handle(handle); }
+        if (buffer) { The_Arena()->free(buffer); }
+#elif defined(AMREX_USE_SYCL)
+        // Without a queue the handle cannot be released.
+        if (mat && live) {
+            oneapi::mkl::sparse::release_matrix_handle(Gpu::Device::streamQueue(), &mat).wait();
+        }
+#endif
+    }
+};
+}
 
 /**
  * \brief Distributed CSR matrix that manages storage and GPU-friendly partitions.
@@ -317,6 +385,11 @@ public:
      * \brief Build GPU-friendly CSR views split into diagonal/off-diagonal blocks.
      *
      * The returned structure aliases the underlying storage; do not outlive this matrix.
+     *
+     * The values can be changed through the non-const view. Finish the
+     * changes before the matrix is used again (e.g., in SpMV), and call
+     * parcsr() again for later changes: do not write through a view
+     * obtained before the matrix was last used.
      */
     [[nodiscard]] ParCsr<T      >       parcsr ()      ;
     //! Const variant of parcsr().
@@ -416,6 +489,8 @@ private:
     local_csr_type m_csr_local; // diagonal block after the split
 
     mutable AlgVector<T,AllocT> m_diagonal;
+
+    std::unique_ptr<detail::SpMVCache> m_spmv; // GPU SpMV of m_csr_local
 
     bool m_split = false; // Has the matrix been split into diagonal and off-diagonal parts?
     // For updateValues: for each entry of the unsplit CSR, its slot in the
@@ -1169,6 +1244,7 @@ SpMatrix<T,Allocator>::updateValues (T const* mat)
         "SpMatrix::updateValues: not for a matrix defined with CsrValid{false}");
     m_diagonal = AlgVector<T,AllocT>{};
     ++m_value_version;
+    m_spmv.reset(); // set up for the old values
     Long const n = m_nnz; // unchanged by the split
     T* AMREX_RESTRICT pmat_l = m_csr_local.mat.data();
 #ifdef AMREX_USE_MPI
@@ -1397,6 +1473,7 @@ template <typename T, template<typename> class Allocator>
 ParCsr<T> SpMatrix<T,Allocator>::parcsr ()
 {
     AMREX_ALWAYS_ASSERT_WITH_MESSAGE(m_split, "SpMatrix::parcsr: column partition not set");
+    m_spmv.reset(); // the values may change
     return ParCsr<T>{m_csr_local.view(),
 #ifdef AMREX_USE_MPI
                      m_csr_remote.view(),

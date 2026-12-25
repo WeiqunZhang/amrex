@@ -4,10 +4,13 @@
 #include <AMReX.H>
 
 #include <cmath>
+#include <utility>
 
 using namespace amrex;
 
 int main(int argc, char *argv[]) {
+  SpMatrix<Real> kept; // destroyed after amrex::Finalize()
+
   amrex::Initialize(argc, argv);
 
   {
@@ -358,6 +361,20 @@ int main(int argc, char *argv[]) {
       amrex::Print() << " Relative max norm error after updateValues: " << error << "\n\n";
       auto eps = (sizeof(Real) == 4) ? Real(1.e-6) : Real(1.e-14);
       AMREX_ALWAYS_ASSERT(error < eps && nbad == 0);
+
+      // Values changed in place through parcsr() after a product
+      {
+          auto a = mat.parcsr();
+          ParallelFor(a.csr0.nnz, [=] AMREX_GPU_DEVICE (Long i) { a.csr0.mat[i] *= Real(2.0); });
+          ParallelFor(a.csr1.nnz, [=] AMREX_GPU_DEVICE (Long i) { a.csr1.mat[i] *= Real(2.0); });
+      }
+      amrex::SpMV(yvec, mat, xvec);
+      amrex::Axpy(yvec, Real(-2.0), yref);
+      Real const error2 = yvec.norminf() / yref.norminf();
+      amrex::Print() << " Relative max norm error after parcsr: " << error2 << "\n\n";
+      AMREX_ALWAYS_ASSERT(error2 < eps);
+
+      kept = std::move(mat); // with the state of its last product
   }
 
   amrex::Finalize();
