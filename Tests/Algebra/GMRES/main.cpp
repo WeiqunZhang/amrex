@@ -169,6 +169,27 @@ int main (int argc, char* argv[])
                 auto const diff = y2.norminf();
                 AMREX_ALWAYS_ASSERT(diff <= Real(100)*std::numeric_limits<Real>::epsilon()*y1.norminf());
             }
+
+            // Dot and ReducePerVector with several vectors against one
+            // vector at a time
+            for (int nvecs = 0; nvecs <= nmax; ++nvecs) {
+                Vector<AlgVector<Real> const*> const pxn(px.begin(), px.begin()+nvecs);
+                auto const dots = amrex::Dot(bvec, pxn);
+                auto const maxs = amrex::ReducePerVector<ReduceOpMax>
+                    (pxn, [=] AMREX_GPU_DEVICE (Long, Real xi) { return std::abs(xi); });
+                AMREX_ALWAYS_ASSERT(int(dots.size()) == nvecs && int(maxs.size()) == nvecs);
+                for (int m = 0; m < nvecs; ++m) {
+                    auto const d1 = amrex::Dot(bvec, x[m]);
+#if defined(AMREX_USE_GPU) || defined(AMREX_USE_OMP) || \
+    defined(__FP_FAST_FMA) || defined(__FP_FAST_FMAF)
+                    AMREX_ALWAYS_ASSERT(std::abs(dots[m]-d1) <= Real(100)
+                                        *std::numeric_limits<Real>::epsilon()*bvec.norm2()*x[m].norm2());
+#else
+                    AMREX_ALWAYS_ASSERT(dots[m] == d1);
+#endif
+                    AMREX_ALWAYS_ASSERT(maxs[m] == x[m].norminf(true));
+                }
+            }
         }
     }
     amrex::Finalize();

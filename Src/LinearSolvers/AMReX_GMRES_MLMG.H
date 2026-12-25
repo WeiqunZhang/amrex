@@ -238,15 +238,12 @@ template <typename MF>
 void GMRESMLMGT<MF>::dotProducts (VEC const& mf, Vector<VEC const*> const& basis,
                                   Vector<RT>& result) const
 {
-    auto const x = GetVecOfConstPtrs(mf);
-    result.resize(basis.size());
-    for (int j = 0; j < basis.size(); ++j) {
-        result[j] = m_linop->dotProductPrecond(x, GetVecOfConstPtrs(*basis[j]), true);
+    Vector<Vector<MF const*>> ys;
+    ys.reserve(basis.size());
+    for (auto const* b : basis) {
+        ys.push_back(GetVecOfConstPtrs(*b));
     }
-    if (!result.empty()) {
-        ParallelAllReduce::Sum(result.data(), int(result.size()),
-                               ParallelContext::CommunicatorSub());
-    }
+    result = m_linop->dotProductsPrecond(GetVecOfConstPtrs(mf), ys);
 }
 
 template <typename MF>

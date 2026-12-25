@@ -1147,6 +1147,37 @@ Real MLCurlCurl::xdoty (int amrlev, int mglev, const MF& x, const MF& y,
     return result;
 }
 
+Vector<Real> MLCurlCurl::xdotys (int amrlev, int mglev, const MF& x,
+                                 Vector<MF const*> const& ys, bool local) const
+{
+    const int nys = int(ys.size());
+    Vector<Real> result(nys, Real(0.0));
+    Vector<MultiFab const*> yd(nys);
+    for (int idim = 0; idim < 3; ++idim) {
+        for (int j = 0; j < nys; ++j) { yd[j] = &((*ys[j])[idim]); }
+        // The mask is 0 or 1, so this is MultiFab::Dot with a mask for each
+        auto const r = amrex::Dot(getDotMask(amrlev,mglev,idim),
+                                  x[idim], 0, yd, 0, 1, IntVect(0), true);
+        for (int j = 0; j < nys; ++j) { result[j] += r[j]; }
+    }
+    if (!local && !result.empty()) {
+        ParallelAllReduce::Sum(result.data(), int(result.size()),
+                               ParallelContext::CommunicatorSub());
+    }
+    return result;
+}
+
+Vector<Real> MLCurlCurl::dotProductsPrecond (Vector<MF const*> const& x,
+                                             Vector<Vector<MF const*>> const& ys,
+                                             bool local) const
+{
+    AMREX_ALWAYS_ASSERT(NAMRLevels() == 1);
+    const int nys = int(ys.size());
+    Vector<MF const*> y0(nys);
+    for (int j = 0; j < nys; ++j) { y0[j] = ys[j][0]; }
+    return xdotys(0, 0, *x[0], y0, local);
+}
+
 Real MLCurlCurl::normInf (int /*amrlev*/, MF const& mf, bool local) const
 {
 #ifdef AMREX_USE_GPU

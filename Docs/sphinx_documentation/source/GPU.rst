@@ -1146,6 +1146,35 @@ minimum and maximum of every component of a :cpp:`MultiFab`.
 
 Like :cpp:`ParReduce`, these functions return local results.
 
+To reduce several :cpp:`MultiFab`\ s that have the same :cpp:`BoxArray` and
+:cpp:`DistributionMapping` with the same operation, use
+:cpp:`ParReducePerFabArray`.  It takes a :cpp:`Vector` of pointers to the
+:cpp:`MultiFab`\ s and returns a :cpp:`Vector` with one local result for
+each of them.  The lambda function has an extra argument, the
+:cpp:`Array4` of one of the :cpp:`MultiFab`\ s.  For example, the following
+function computes the maximum of the absolute value of each
+:cpp:`MultiFab`.
+
+.. highlight:: c++
+
+::
+
+    Vector<Real> compute_maxabs (Vector<MultiFab const*> const& mfs)
+    {
+        return ParReducePerFabArray(TypeList<ReduceOpMax>{}, TypeList<Real>{},
+                                    mfs, IntVect(0), mfs[0]->nComp(),
+               [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int n,
+                                     Array4<Real const> const& a) noexcept -> Real
+               {
+                   amrex::ignore_unused(box_no);
+                   return std::abs(a(i,j,k,n));
+               });
+    }
+
+For dot products, :cpp:`amrex::Dot` has overloads that take a
+:cpp:`Vector` of pointers and return the dot products of one
+:cpp:`MultiFab` with each of them.
+
 Box, IntVect and IndexType
 --------------------------
 

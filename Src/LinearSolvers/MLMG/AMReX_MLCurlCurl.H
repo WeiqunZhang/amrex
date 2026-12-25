@@ -224,6 +224,15 @@ public:
      */
     RT xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool local) const override;
 
+    //! Dot products of \p x with each of \p ys, in one pass over the data.
+    Vector<RT> xdotys (int amrlev, int mglev, const MF& x, Vector<MF const*> const& ys,
+                       bool local) const override;
+
+    //! Dot products of \p x with each of \p ys for a single AMR level.
+    Vector<RT> dotProductsPrecond (Vector<MF const*> const& x,
+                                   Vector<Vector<MF const*>> const& ys,
+                                   bool local = false) const override;
+
     /**
      * \brief Infinity norm helper for vector-valued MultiFabs.
      *
