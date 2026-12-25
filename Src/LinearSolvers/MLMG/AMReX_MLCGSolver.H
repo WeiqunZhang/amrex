@@ -300,15 +300,11 @@ MLCGSolverT<MF>::solve_bicgstab (MF& sol, const MF& rhs, RT eps_rel, RT eps_abs)
 
         Lp.apply(amrlev, mglev, t, r, MLLinOpT<MF>::BCMode::Homogeneous, MLLinOpT<MF>::StateMode::Correction);
         Lp.normalize(amrlev, mglev, t);
-        //
-        // This is a little funky.  I want to elide one of the reductions
-        // in the following two dotxy()s.  We do that by calculating the "local"
-        // values and then reducing the two local values at the same time.
-        //
-        RT tvals[2] = { dotxy(t,t,true), dotxy(t,r,true) };
+        // t.t and t.r in one pass over the data and one reduction
+        Vector<RT> tvals = Lp.xdotys(amrlev, mglev, t, {&t, &r}, true);
 
         BL_PROFILE_VAR("MLCGSolver::ParallelAllReduce", blp_par);
-        ParallelAllReduce::Sum(tvals,2,Lp.BottomCommunicator());
+        ParallelAllReduce::Sum(tvals.data(),2,Lp.BottomCommunicator());
         BL_PROFILE_VAR_STOP(blp_par);
 
         if ( tvals[0] != RT(0.0) )

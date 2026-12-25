@@ -179,14 +179,7 @@ void KrylovMV<S,T>::dotProducts (VEC const& vec,
                                 Vector<VEC const*> const& basis,
                                 Vector<T>& result)
 {
-    result.resize(basis.size());
-    for (int j = 0; j < basis.size(); ++j) {
-        result[j] = amrex::Dot(vec, *basis[j], true);
-    }
-    if (!result.empty()) {
-        ParallelAllReduce::Sum(result.data(), int(result.size()),
-                               ParallelContext::CommunicatorSub());
-    }
+    result = amrex::Dot(vec, basis);
 }
 
 template <template <typename, typename> class S, typename T>

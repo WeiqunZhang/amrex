@@ -732,6 +732,19 @@ public:
     virtual RT xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool local) const = 0;
 
     /**
+     * \brief Dot products of \p x with several vectors, each as xdoty.
+     *
+     * \param amrlev AMR level index.
+     * \param mglev  Multigrid level index.
+     * \param x      First vector of each product.
+     * \param ys     Second vectors.
+     * \param local  True to skip the MPI reduction.
+     * \return One dot product for each vector in \p ys.
+     */
+    virtual Vector<RT> xdotys (int amrlev, int mglev, const MF& x, Vector<MF const*> const& ys,
+                               bool local) const;
+
+    /**
      * \brief Dot product over the composite AMR hierarchy, excluding cells
      * covered by finer levels.  Used when the operator acts as a preconditioner.
      *
@@ -742,6 +755,19 @@ public:
      */
     virtual RT dotProductPrecond (Vector<MF const*> const& x, Vector<MF const*> const& y,
                                   bool local = false) const;
+
+    /**
+     * \brief Dot products of \p x with several vectors, each as
+     * dotProductPrecond.
+     *
+     * \param x Vector of pointers to fields (one per AMR level).
+     * \param ys Second vectors, each a vector of pointers (one per AMR level).
+     * \param local If true, skip the MPI reduction.
+     * \return One dot product for each vector in \p ys.
+     */
+    virtual Vector<RT> dotProductsPrecond (Vector<MF const*> const& x,
+                                           Vector<Vector<MF const*>> const& ys,
+                                           bool local = false) const;
 
     /**
      * \brief L2 norm over the composite AMR hierarchy, excluding cells
@@ -2512,11 +2538,46 @@ MLLinOpT<MF>::setLevelBC (int amrlev, const AMF* levelbcdata,
 
 template <typename MF>
 auto
+MLLinOpT<MF>::xdotys (int amrlev, int mglev, const MF& x, Vector<MF const*> const& ys,
+                      bool local) const -> Vector<RT>
+{
+    Vector<RT> result;
+    result.reserve(ys.size());
+    for (auto const* y : ys) {
+        result.push_back(xdoty(amrlev, mglev, x, *y, true));
+    }
+    if (!local && !result.empty()) {
+        ParallelAllReduce::Sum(result.data(), int(result.size()),
+                               ParallelContext::CommunicatorSub());
+    }
+    return result;
+}
+
+template <typename MF>
+auto
 MLLinOpT<MF>::dotProductPrecond (Vector<MF const*> const& x, Vector<MF const*> const& y,
                                  bool local) const -> RT
 {
     AMREX_ALWAYS_ASSERT(NAMRLevels() == 1);
     return xdoty(0,0,*x[0],*y[0],local);
+}
+
+template <typename MF>
+auto
+MLLinOpT<MF>::dotProductsPrecond (Vector<MF const*> const& x,
+                                  Vector<Vector<MF const*>> const& ys,
+                                  bool local) const -> Vector<RT>
+{
+    Vector<RT> result;
+    result.reserve(ys.size());
+    for (auto const& y : ys) {
+        result.push_back(dotProductPrecond(x, y, true));
+    }
+    if (!local && !result.empty()) {
+        ParallelAllReduce::Sum(result.data(), int(result.size()),
+                               ParallelContext::CommunicatorSub());
+    }
+    return result;
 }
 
 template <typename MF>

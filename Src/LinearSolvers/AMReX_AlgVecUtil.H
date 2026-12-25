@@ -3,8 +3,12 @@
 #include <AMReX_Config.H>
 
 #include <AMReX_AlgVector.H>
+#include <AMReX_OpenMP.H>
+#include <AMReX_Reduce.H>
+#include <AMReX_TypeList.H>
 
 #include <algorithm>
+#include <utility>
 
 namespace amrex {
 
@@ -181,6 +185,207 @@ T Dot (AlgVector<T,Allocator> const& x, AlgVector<T,Allocator> const& y, bool lo
                          });
     if (!local) {
         ParallelAllReduce::Sum(r, ParallelContext::CommunicatorSub());
+    }
+    return r;
+}
+
+/// \cond DOXYGEN_IGNORE
+namespace detail {
+
+#ifndef AMREX_USE_GPU
+    // The N values of element i. As for FabArrays (AMReX_ParReduce.H), these
+    // are function objects with forced inlining, and the function with the
+    // loop is flattened, so that the loop is vectorized for any N.
+    template <typename T, typename F>
+    struct MultiElem
+    {
+        F const& f;
+        Long i;
+        AMREX_FORCE_INLINE
+        T operator() (int m) const noexcept { return f(i,m); }
+    };
+
+    template <int N, typename T, typename F>
+    struct MultiElems
+    {
+        F const& f;
+        using Tup = TypeMultiplier<GpuTuple, TypeArray<T,N>>;
+        AMREX_FORCE_INLINE
+        Tup operator() (Long i) const noexcept
+        {
+            return Reduce::detail::tuple_from<Tup>(MultiElem<T,F>{f,i},
+                                                   std::make_index_sequence<N>());
+        }
+    };
+#endif
+
+    // result[m] is the reduction of f(i,m) over 0 <= i < n, for 0 <= m < N
+    template <typename... Ps> // the reduce operator, once for each result
+    struct ReduceMultiImpl
+    {
+        static constexpr int N = sizeof...(Ps);
+
+#ifdef AMREX_USE_GPU
+
+        template <typename T, typename F>
+        static void eval (Long n, F const& f, T* result)
+        {
+            using Tup = TypeMultiplier<GpuTuple, TypeArray<T,N>>;
+            ReduceOps<Ps...> reduce_op;
+            TypeMultiplier<ReduceData, TypeArray<T,N>> reduce_data(reduce_op);
+            reduce_op.eval(n, reduce_data, [=] AMREX_GPU_DEVICE (Long i) noexcept -> Tup
+            {
+                return Reduce::detail::tuple_from<Tup>([&] (int m) -> T { return f(i,m); },
+                                                       std::make_index_sequence<N>());
+            });
+            Tup const hv = reduce_data.value(reduce_op);
+            Reduce::detail::tuple_to_array(hv, result, std::make_index_sequence<N>());
+        }
+
+#else
+
+        template <typename T, typename F>
+        AMREX_FLATTEN
+        static void eval_chunk (Long ib, Long ie, F const& f,
+                                TypeMultiplier<GpuTuple, TypeArray<T,N>>& r) noexcept
+        {
+            using Tup = TypeMultiplier<GpuTuple, TypeArray<T,N>>;
+            Tup rem;
+            Reduce::detail::for_each_init<0,Tup,Ps...>(rem);
+            Reduce::detail::Lanes<Tup> acc;
+            Reduce::detail::lanes_set<0>(acc, rem);
+            Reduce::detail::reduce_row<Ps...>(ib, ie-1, acc, rem, MultiElems<N,T,F>{f});
+            Reduce::detail::lanes_fold<0,Tup,Ps...>(acc, rem);
+            Reduce::detail::for_each_local<0,Tup,Ps...>(r, rem);
+        }
+
+        // The chunks of Reduce::Sum, Min and Max. One partial result per
+        // thread, combined in thread order.
+        template <typename T, typename F>
+        static void eval (Long n, F const& f, T* result)
+        {
+            using Tup = TypeMultiplier<GpuTuple, TypeArray<T,N>>;
+            auto const cn = Reduce::detail::chunks_1d(n);
+            Long const chunk = cn.first;
+            Long const nchunks = cn.second;
+            Tup r;
+            Reduce::detail::for_each_init<0,Tup,Ps...>(r);
+            Vector<Tup> partial(OpenMP::get_max_threads(), r);
+#ifdef AMREX_USE_OMP
+#pragma omp parallel
+#endif
+            {
+                Tup rt = r;
+#ifdef AMREX_USE_OMP
+#pragma omp for schedule(static) nowait
+#endif
+                for (Long ic = 0; ic < nchunks; ++ic) {
+                    Long const ib = ic*chunk;
+                    eval_chunk<T>(ib, std::min(ib+chunk, n), f, rt);
+                }
+                partial[OpenMP::get_thread_num()] = rt;
+            }
+            for (auto const& rt : partial) {
+                Reduce::detail::for_each_local<0,Tup,Ps...>(r, rt);
+            }
+            Reduce::detail::tuple_to_array(r, result, std::make_index_sequence<N>());
+        }
+
+#endif
+    };
+
+    // One pass with exactly nres results, 1 <= nres <= N
+    template <int N, typename Op, typename T, typename F>
+    void ReduceMultiN (Long n, int nres, F const& f, T* result)
+    {
+        if constexpr (N > 1) {
+            if (nres < N) {
+                ReduceMultiN<N-1,Op>(n, nres, f, result);
+                return;
+            }
+        }
+        TypeMultiplier<ReduceMultiImpl, TypeArray<Op,N>>::eval(n, f, result);
+    }
+
+    // f with the data of vector m
+    template <typename T, typename F>
+    struct PerVectorKernel
+    {
+        F f;
+        GpuArray<T const*,Reduce::detail::multi_max> p;
+        AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+        T operator() (Long i, int m) const noexcept { return f(i,p[m][i]); }
+    };
+}
+/// \endcond
+
+/**
+ * \brief Reduce with a separate result for each AlgVector
+ *
+ * Up to 8 vectors are reduced in one pass over the data. No MPI reduction is
+ * done.
+ *
+ * \code
+ *     // Dot products of x with the vectors in ys
+ *     auto const* px = x.data();
+ *     auto r = ReducePerVector<ReduceOpSum>(ys, [=] AMREX_GPU_DEVICE (Long i, Real yi)
+ *                                           { return px[i]*yi; });
+ * \endcode
+ *
+ * \tparam Op reduce operator, e.g. ReduceOpSum, ReduceOpMin or ReduceOpMax
+ *
+ * \param xs Vectors with the same partition.
+ * \param f Callable with signature `T(Long i, T xi)`, where `xi` is element
+ *          `i` of one of the vectors.
+ * \return One result for each vector in \p xs, in their order.
+ */
+template <typename Op, typename T, typename Allocator, typename F>
+Vector<T> ReducePerVector (Vector<AlgVector<T,Allocator> const*> const& xs, F const& f)
+{
+    auto const nxs = int(xs.size());
+    Vector<T> r(nxs);
+    constexpr int nmax = Reduce::detail::multi_max;
+    for (int j = 0; j < nxs; j += nmax) {
+        int const nres = std::min(nmax, nxs-j);
+        detail::PerVectorKernel<T,F> kernel{f, {}};
+        for (int m = 0; m < nres; ++m) {
+            AMREX_ASSERT(xs[j+m]->numLocalRows() == xs[0]->numLocalRows());
+            kernel.p[m] = xs[j+m]->data();
+        }
+        detail::ReduceMultiN<nmax,Op>(xs[j]->numLocalRows(), nres, kernel, r.data()+j);
+    }
+    return r;
+}
+
+/**
+ * \brief Dot products of an AlgVector with several AlgVectors
+ *
+ * Up to 8 dot products are computed in one pass over the data, and there is
+ * one MPI reduction for all of them.
+ *
+ * \param x First vector of each product.
+ * \param ys Second vectors, with the same partition as \p x.
+ * \param local Set true to skip the MPI reduction and return only this rank's
+ *              contributions.
+ * \return The dot product of \p x and each vector in \p ys, in their order.
+ */
+template <typename T, typename Allocator>
+Vector<T> Dot (AlgVector<T,Allocator> const& x,
+               Vector<AlgVector<T,Allocator> const*> const& ys, bool local = false)
+{
+    Vector<T> r;
+    if (ys.size() == 1) {
+        r.push_back(Dot(x, *ys[0], true));
+    } else if (!ys.empty()) {
+        AMREX_ASSERT(x.numLocalRows() == ys[0]->numLocalRows());
+        auto const* px = x.data();
+        r = ReducePerVector<ReduceOpSum>(ys, [=] AMREX_GPU_DEVICE (Long i, T yi) noexcept
+                                         {
+                                             return px[i] * yi;
+                                         });
+    }
+    if (!local && !r.empty()) {
+        ParallelAllReduce::Sum(r.data(), int(r.size()), ParallelContext::CommunicatorSub());
     }
     return r;
 }
