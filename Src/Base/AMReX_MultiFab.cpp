@@ -826,6 +826,71 @@ MultiFab::min (int comp, int nghost, bool local) const
     return mn;
 }
 
+namespace {
+    // Local min (Op is ReduceOpMin) or max of each component, with the
+    // kernels of MultiFab::min and max for one component. covered is the
+    // value of an EB covered cell.
+    template <typename Op>
+    Vector<Real> minmax_comps (MultiFab const& mf, Vector<int> const& comps, int nghost,
+                               Real covered)
+    {
+        auto const n = int(comps.size());
+        auto const& ma = mf.const_arrays();
+#ifdef AMREX_USE_EB
+        // Mask only when the EB flags have this MultiFab's index type.
+        if ( mf.hasEBFabFactory() &&
+             mf.ixType() == dynamic_cast<EBFArrayBoxFactory const&>(mf.Factory())
+                                .getMultiEBCellFlagFab().ixType() )
+        {
+            const auto& ebfactory = dynamic_cast<EBFArrayBoxFactory const&>(mf.Factory());
+            auto const& flagsma = ebfactory.getMultiEBCellFlagFab().const_arrays();
+            return Reduce::detail::ParReduceComps<Op,Real>(mf, IntVect(nghost), comps.data(), n,
+            [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int comp) noexcept -> Real
+            {
+#ifdef AMREX_USE_GPU
+                return flagsma[box_no](i,j,k).isCovered() ? covered : ma[box_no](i,j,k,comp);
+#else // for vectorization
+                Real const v = ma[box_no](i,j,k,comp);
+                return flagsma[box_no](i,j,k).isCovered() ? covered : v;
+#endif
+            });
+        }
+#else
+        amrex::ignore_unused(covered);
+#endif
+        return Reduce::detail::ParReduceComps<Op,Real>(mf, IntVect(nghost), comps.data(), n,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int comp) noexcept -> Real
+        {
+            return ma[box_no](i,j,k,comp);
+        });
+    }
+}
+
+Vector<Real>
+MultiFab::min (const Vector<int>& comps, int nghost, bool local) const
+{
+    BL_PROFILE("MultiFab::min(comps)");
+
+    BL_ASSERT(nghost >= 0 && n_grow.allGE(nghost));
+
+    auto const n = int(comps.size());
+    Vector<Real> mn;
+#ifdef AMREX_USE_GPU
+    if (Gpu::notInLaunchRegion()) {
+        for (int comp : comps) { mn.push_back(this->min(comp, nghost, true)); }
+    } else
+#endif
+    {
+        mn = minmax_comps<ReduceOpMin>(*this, comps, nghost, AMREX_REAL_MAX);
+    }
+
+    if (!local && n > 0) {
+        ParallelAllReduce::Min(mn.dataPtr(), n, ParallelContext::CommunicatorSub());
+    }
+
+    return mn;
+}
+
 Real
 MultiFab::min (const Box& region, int comp, int nghost, bool local) const
 {
@@ -1015,6 +1080,31 @@ MultiFab::max (int comp, int nghost, bool local) const
     return mx;
 }
 
+Vector<Real>
+MultiFab::max (const Vector<int>& comps, int nghost, bool local) const
+{
+    BL_PROFILE("MultiFab::max(comps)");
+
+    BL_ASSERT(nghost >= 0 && n_grow.allGE(nghost));
+
+    auto const n = int(comps.size());
+    Vector<Real> mx;
+#ifdef AMREX_USE_GPU
+    if (Gpu::notInLaunchRegion()) {
+        for (int comp : comps) { mx.push_back(this->max(comp, nghost, true)); }
+    } else
+#endif
+    {
+        mx = minmax_comps<ReduceOpMax>(*this, comps, nghost, AMREX_REAL_LOWEST);
+    }
+
+    if (!local && n > 0) {
+        ParallelAllReduce::Max(mx.dataPtr(), n, ParallelContext::CommunicatorSub());
+    }
+
+    return mx;
+}
+
 Real
 MultiFab::max (const Box& region, int comp, int nghost, bool local) const
 {
@@ -1175,45 +1265,7 @@ Vector<Real>
 MultiFab::norm0 (const Vector<int>& comps, int nghost, bool local, bool ignore_covered) const
 {
     BL_PROFILE("MultiFab::norm0(comps)");
-
-    int n = static_cast<int>(comps.size());
-    Vector<Real> nm0;
-
-    // One pass over all components only pays off on GPU.
-#ifdef AMREX_USE_GPU
-    bool eb_covered = false;
-#ifdef AMREX_USE_EB
-    eb_covered = this->is_cell_centered() && this->hasEBFabFactory() && ignore_covered;
-#endif
-    if (Gpu::inLaunchRegion() && !eb_covered && n > 0 && this->local_size() > 0)
-    {
-        Gpu::AsyncVector<int> dcomps(n);
-        Gpu::copyAsync(Gpu::hostToDevice, comps.begin(), comps.end(), dcomps.begin());
-        int const* pcomps = dcomps.data();
-        auto const& ma = this->const_arrays();
-        Math::detail::AbsNanToInf<Real> const absinf{};
-        nm0 = ParReducePerComp(TypeList<ReduceOpMax>{}, TypeList<Real>{}, *this, IntVect(nghost), n,
-        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int m) noexcept -> GpuTuple<Real>
-        {
-            return absinf(ma[box_no](i,j,k,pcomps[m]));
-        });
-        // ParReducePerComp returns lowest() if all grown boxes are empty
-        for (auto& x : nm0) { x = std::max(x, 0.0_rt); }
-    }
-    else
-#endif
-    {
-        nm0.reserve(n);
-        for (int comp : comps) {
-            nm0.push_back(this->norm0(comp, nghost, true, ignore_covered));
-        }
-    }
-
-    if (!local) {
-        ParallelAllReduce::Max(nm0.dataPtr(), n, ParallelContext::CommunicatorSub());
-    }
-
-    return nm0;
+    return FabArray<FArrayBox>::norminf(comps, IntVect(nghost), local, ignore_covered);
 }
 
 Real
@@ -1293,10 +1345,10 @@ MultiFab::norm2 (const Vector<int>& comps) const
     int n = static_cast<int>(comps.size());
     Vector<Real> nm2;
 
-    // One pass over all components only pays off on GPU.
 #ifdef AMREX_USE_GPU
     if (Gpu::inLaunchRegion() && n > 0 && this->local_size() > 0)
     {
+        // Two kernels for any number of components
         Gpu::AsyncVector<int> dcomps(n);
         Gpu::copyAsync(Gpu::hostToDevice, comps.begin(), comps.end(), dcomps.begin());
         int const* pcomps = dcomps.data();
@@ -1305,6 +1357,19 @@ MultiFab::norm2 (const Vector<int>& comps) const
         [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int m) noexcept -> GpuTuple<Real>
         {
             Real const v = ma[box_no](i,j,k,pcomps[m]);
+            return v*v;
+        });
+    }
+    else
+#else
+    if (n > 0 && this->local_size() > 0)
+    {
+        // Several components per pass
+        auto const& ma = this->const_arrays();
+        nm2 = Reduce::detail::ParReduceComps<ReduceOpSum,Real>(*this, IntVect(0), comps.data(), n,
+        [=] (int box_no, int i, int j, int k, int comp) noexcept -> Real
+        {
+            Real const v = ma[box_no](i,j,k,comp);
             return v*v;
         });
     }
@@ -1391,17 +1456,15 @@ MultiFab::norm1 (int comp, int ngrow, bool local) const
 Vector<Real>
 MultiFab::norm1 (const Vector<int>& comps, int ngrow, bool local) const
 {
-    BL_ASSERT(ixType().cellCentered());
-
     BL_PROFILE("MultiFab::norm1(comps)");
 
     int n = static_cast<int>(comps.size());
     Vector<Real> nm1;
 
-    // One pass over all components only pays off on GPU.
 #ifdef AMREX_USE_GPU
     if (Gpu::inLaunchRegion() && n > 0 && this->local_size() > 0)
     {
+        // Two kernels for any number of components
         Gpu::AsyncVector<int> dcomps(n);
         Gpu::copyAsync(Gpu::hostToDevice, comps.begin(), comps.end(), dcomps.begin());
         int const* pcomps = dcomps.data();
@@ -1410,6 +1473,18 @@ MultiFab::norm1 (const Vector<int>& comps, int ngrow, bool local) const
         [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int m) noexcept -> GpuTuple<Real>
         {
             return std::abs(ma[box_no](i,j,k,pcomps[m]));
+        });
+    }
+    else
+#else
+    if (n > 0 && this->local_size() > 0)
+    {
+        // Several components per pass
+        auto const& ma = this->const_arrays();
+        nm1 = Reduce::detail::ParReduceComps<ReduceOpSum,Real>(*this, IntVect(ngrow), comps.data(), n,
+        [=] (int box_no, int i, int j, int k, int comp) noexcept -> Real
+        {
+            return std::abs(ma[box_no](i,j,k,comp));
         });
     }
     else

@@ -139,10 +139,19 @@ public:
     //! Dot-product helper.
     RT xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool local) const final;
 
+    //! Dot products of \p x with each of \p ys, in one pass over the data.
+    Vector<RT> xdotys (int amrlev, int mglev, const MF& x, Vector<MF const*> const& ys,
+                       bool local) const final;
+
     //! Dot product used when the operator acts as a preconditioner.
     RT dotProductPrecond (Vector<MF const*> const& x,
                           Vector<MF const*> const& y,
                           bool local = false) const final;
+
+    //! dotProductPrecond of \p x with each of \p ys, in one pass over the data.
+    Vector<RT> dotProductsPrecond (Vector<MF const*> const& x,
+                                   Vector<Vector<MF const*>> const& ys,
+                                   bool local = false) const final;
 
     //! L2 norm used when the operator acts as a preconditioner.
     RT norm2Precond (Vector<MF const*> const& x) const final;

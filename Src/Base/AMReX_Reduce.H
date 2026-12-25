@@ -230,6 +230,23 @@ inline constexpr int nacc = 8;
 #endif
 static_assert(nacc == 8, "The AMREX_PRAGMA_NACC unroll factors assume nacc == 8");
 
+// Reductions with several results of one type: the most results per pass
+inline constexpr int multi_max = 8;
+
+// Tup{g(0), g(1), ...}
+template <typename Tup, typename G, std::size_t... Is>
+AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+Tup tuple_from (G const& g, std::index_sequence<Is...>) noexcept
+{
+    return Tup{g(int(Is))...};
+}
+
+template <typename Tup, typename T, std::size_t... Is>
+void tuple_to_array (Tup const& t, T* a, std::index_sequence<Is...>) noexcept
+{
+    ((a[Is] = amrex::get<Is>(t)), ...);
+}
+
 // Split a 1D range into chunks of a multiple of nacc, enough for all threads.
 template <std::integral N>
 std::pair<N,N> chunks_1d (N n)

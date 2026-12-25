@@ -253,6 +253,48 @@ MLNodeLinOpT<MF>::dotProductPrecond (Vector<MF const*> const& x,
 
 template <typename MF>
 auto
+MLNodeLinOpT<MF>::xdotys (int amrlev, int mglev, const MF& x, Vector<MF const*> const& ys,
+                          bool local) const -> Vector<RT>
+{
+    amrex::ignore_unused(amrlev);
+    AMREX_ASSERT(amrlev==0);
+    AMREX_ASSERT(mglev+1==this->m_num_mg_levels[0] || mglev==0);
+    const auto& mask = (mglev+1 == this->m_num_mg_levels[0]) ? m_bottom_dot_mask : m_coarse_dot_mask;
+    const int ncomp = x.nComp();
+    const IntVect nghost(0);
+    Vector<RT> result = amrex::Dot(mask, x, 0, ys, 0, ncomp, nghost, true);
+    if (!local && !result.empty()) {
+        ParallelAllReduce::Sum(result.data(), int(result.size()),
+                               ParallelContext::CommunicatorSub());
+    }
+    return result;
+}
+
+template <typename MF>
+auto
+MLNodeLinOpT<MF>::dotProductsPrecond (Vector<MF const*> const& x,
+                                      Vector<Vector<MF const*>> const& ys,
+                                      bool local) const -> Vector<RT>
+{
+    const int ncomp = x[0]->nComp();
+    const int nys = int(ys.size());
+    Vector<RT> result(nys, RT(0));
+    Vector<MF const*> ylev(nys);
+    for (int ilev = 0; ilev < this->NAMRLevels(); ++ilev) {
+        for (int j = 0; j < nys; ++j) { ylev[j] = ys[j][ilev]; }
+        Vector<RT> const r = amrex::Dot(m_precond_weight_mask[ilev],
+                                        *x[ilev],0,ylev,0,ncomp,IntVect(0),true);
+        for (int j = 0; j < nys; ++j) { result[j] += r[j]; }
+    }
+    if (!local && !result.empty()) {
+        ParallelAllReduce::Sum(result.data(), int(result.size()),
+                               ParallelContext::CommunicatorSub());
+    }
+    return result;
+}
+
+template <typename MF>
+auto
 MLNodeLinOpT<MF>::norm2Precond (Vector<MF const*> const& x) const -> RT
 {
     RT result = 0;

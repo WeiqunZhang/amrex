@@ -588,12 +588,7 @@ void back_substitute (CrossProj::Level& T, MultiFab const& xr)
 // max |u| (global)
 Real maxabs (MultiFab const& u, int ncomp)
 {
-    Real s = Real(0.0);
-    for (int n = 0; n < ncomp; ++n) {
-        s = std::max(s, u.norminf(n, 0, true));
-    }
-    ParallelAllReduce::Max(s, ParallelContext::CommunicatorSub());
-    return s;
+    return u.norminf(0, ncomp, IntVect(0));
 }
 
 // q = A p (p needs filled ghosts); returns p.q (global)

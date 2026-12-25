@@ -167,6 +167,15 @@ public:
               int        nghost = 0,
               bool       local = false) const;
     /**
+    * \brief Returns the minimum value of each component in \p comps.
+    *
+    * Result m is the same as min(comps[m], nghost, local), with one MPI
+    * reduction for all components.
+    * \warning Unless \p local is true, this routine performs an MPI collective
+    * and every rank in the current active MPI communicator must participate.
+    */
+    [[nodiscard]] Vector<Real> min (const Vector<int>& comps, int nghost = 0, bool local = false) const;
+    /**
     * \brief Returns the maximum value contained in component \p comp of the
     * MultiFab.
     * \warning Unless \p local is true, this routine performs an MPI collective
@@ -191,6 +200,15 @@ public:
               int        comp,
               int        nghost = 0,
               bool       local = false) const;
+    /**
+    * \brief Returns the maximum value of each component in \p comps.
+    *
+    * Result m is the same as max(comps[m], nghost, local), with one MPI
+    * reduction for all components.
+    * \warning Unless \p local is true, this routine performs an MPI collective
+    * and every rank in the current active MPI communicator must participate.
+    */
+    [[nodiscard]] Vector<Real> max (const Vector<int>& comps, int nghost = 0, bool local = false) const;
     /**
     * \brief Returns the maximum *absolute* value contained in
     * component comp of the MultiFab.

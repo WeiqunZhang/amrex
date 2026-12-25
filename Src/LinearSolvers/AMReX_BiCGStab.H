@@ -5,6 +5,7 @@
 #include <AMReX_BLProfiler.H>
 #include <AMReX_Math.H>
 #include <AMReX_Print.H>
+#include <AMReX_Vector.H>
 
 #include <cmath>
 #include <iomanip>
@@ -18,6 +19,8 @@ namespace amrex {
  * The operator type `M` must provide the same interface as for
  * amrex::GMRES: `makeVecRHS`, `makeVecLHS`, `norm2`, `dotProduct`, `assign`,
  * `increment`, `linComb`, `scale`, `setToZero`, `apply` and `precond`.
+ * If `M` also provides the optional `dotProducts` of amrex::GMRES, it is used
+ * for the two dot products of an iteration that have a vector in common.
  */
 template <typename V, typename M>
 class BiCGStab
@@ -140,6 +143,13 @@ void BiCGStab<V,M>::solve (V& a_sol, V const& a_rhs, RT a_tol_rel, RT a_tol_abs,
 
     RT rho_1 = RT(0), alpha = RT(0), omega = RT(0);
 
+    constexpr bool batched_dots = requires (
+        M& op, V const& x, Vector<V const*> const& ys, Vector<RT>& dots) {
+        op.dotProducts(x, ys, dots);
+    };
+    Vector<V const*> const tr{&t, &r};
+    Vector<RT> tdots(2);
+
     auto converged = [&] (RT rn) {
         return rn == RT(0) || rn < m_rtol*rnorm0 || rn < m_atol;
     };
@@ -182,9 +192,17 @@ void BiCGStab<V,M>::solve (V& a_sol, V const& a_rhs, RT a_tol_rel, RT a_tol_abs,
         m_linop->precond(sh, r);
         m_linop->apply(t, sh);
 
-        RT const tt = m_linop->dotProduct(t, t);
-        if (tt == RT(0) || !amrex::isfinite(tt)) { m_status = 4; break; }
-        omega = m_linop->dotProduct(t, r) / tt;
+        if constexpr (batched_dots) {
+            m_linop->dotProducts(t, tr, tdots); // t.t and t.r
+            RT const tt = tdots[0];
+            if (tt == RT(0) || !amrex::isfinite(tt)) { m_status = 4; break; }
+            omega = tdots[1] / tt;
+        } else {
+            amrex::ignore_unused(tr, tdots);
+            RT const tt = m_linop->dotProduct(t, t);
+            if (tt == RT(0) || !amrex::isfinite(tt)) { m_status = 4; break; }
+            omega = m_linop->dotProduct(t, r) / tt;
+        }
         if (omega == RT(0) || !amrex::isfinite(omega)) { m_status = 5; break; }
 
         m_linop->increment(a_sol, sh, omega);

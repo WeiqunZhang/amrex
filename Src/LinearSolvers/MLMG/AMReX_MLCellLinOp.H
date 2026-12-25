@@ -13,6 +13,8 @@
 #include <AMReX_MLLinOp_F.H>
 #endif
 
+#include <numeric>
+
 namespace amrex {
 
 /**
@@ -469,6 +471,10 @@ public:
      */
     RT xdoty (int amrlev, int mglev, const MF& x, const MF& y, bool local) const final;
 
+    //! Dot products of \p x with each of \p ys, in one pass over the data.
+    Vector<RT> xdotys (int amrlev, int mglev, const MF& x, Vector<MF const*> const& ys,
+                       bool local) const final;
+
     /**
      * \brief Dot product over the composite AMR hierarchy, excluding cells
      * covered by finer levels (used when the operator is a preconditioner).
@@ -480,6 +486,11 @@ public:
      */
     RT dotProductPrecond (Vector<MF const*> const& x, Vector<MF const*> const& y,
                           bool local = false) const final;
+
+    //! dotProductPrecond of \p x with each of \p ys, in one pass over the data.
+    Vector<RT> dotProductsPrecond (Vector<MF const*> const& x,
+                                   Vector<Vector<MF const*>> const& ys,
+                                   bool local = false) const final;
 
     /**
      * \brief L2 norm over the composite AMR hierarchy, excluding cells
@@ -2576,7 +2587,9 @@ MLCellLinOpT<MF>::getSolvabilityOffset (int amrlev, int mglev, MF const& rhs) co
     computeVolInv();
 
     const int ncomp = this->getNComp();
-    Vector<RT> offset(ncomp);
+    Vector<int> comps(ncomp);
+    std::iota(comps.begin(), comps.end(), 0);
+    Vector<RT> offset;
 
 #ifdef AMREX_USE_EB
     const auto *factory = dynamic_cast<EBFArrayBoxFactory const*>(this->Factory(amrlev,mglev));
@@ -2584,10 +2597,7 @@ MLCellLinOpT<MF>::getSolvabilityOffset (int amrlev, int mglev, MF const& rhs) co
     {
         if constexpr (std::is_same<MF,MultiFab>()) {
             const MultiFab& vfrac = factory->getVolFrac();
-            for (int c = 0; c < ncomp; ++c) {
-                offset[c] = amrex::Dot(rhs, c, vfrac, 0, 1, IntVect(0), true)
-                    * m_volinv[amrlev][mglev];
-            }
+            offset = amrex::Dot(rhs, comps, vfrac, 0, IntVect(0), true);
         } else {
             amrex::Abort("TODO: MLMG with EB only works with MultiFab");
         }
@@ -2595,10 +2605,9 @@ MLCellLinOpT<MF>::getSolvabilityOffset (int amrlev, int mglev, MF const& rhs) co
     else
 #endif
     {
-        for (int c = 0; c < ncomp; ++c) {
-            offset[c] = rhs.sum(c,IntVect(0),true) * m_volinv[amrlev][mglev];
-        }
+        offset = rhs.sum(comps, IntVect(0), true);
     }
+    for (auto& x : offset) { x *= m_volinv[amrlev][mglev]; }
 
     ParallelAllReduce::Sum(offset.data(), ncomp, ParallelContext::CommunicatorSub());
 
@@ -2981,6 +2990,47 @@ MLCellLinOpT<MF>::dotProductPrecond (Vector<MF const*> const& x, Vector<MF const
                          *y[this->NAMRLevels()-1], 0, ncomp, nghost, true);
     if (!local) {
         ParallelAllReduce::Sum(result, ParallelContext::CommunicatorSub());
+    }
+    return result;
+}
+
+template <typename MF>
+auto
+MLCellLinOpT<MF>::xdotys (int /*amrlev*/, int /*mglev*/, const MF& x,
+                          Vector<MF const*> const& ys, bool local) const -> Vector<RT>
+{
+    const int ncomp = this->getNComp();
+    const IntVect nghost(0);
+    Vector<RT> result = amrex::Dot(x,0,ys,0,ncomp,nghost,true);
+    if (!local && !result.empty()) {
+        ParallelAllReduce::Sum(result.data(), int(result.size()),
+                               ParallelContext::CommunicatorSub());
+    }
+    return result;
+}
+
+template <typename MF>
+auto
+MLCellLinOpT<MF>::dotProductsPrecond (Vector<MF const*> const& x,
+                                      Vector<Vector<MF const*>> const& ys,
+                                      bool local) const -> Vector<RT>
+{
+    const int ncomp = this->getNComp();
+    const IntVect nghost(0);
+    const int nlevs = this->NAMRLevels();
+    const int nys = int(ys.size());
+    Vector<RT> result(nys, RT(0));
+    Vector<MF const*> ylev(nys);
+    for (int ilev = 0; ilev < nlevs; ++ilev) {
+        for (int j = 0; j < nys; ++j) { ylev[j] = ys[j][ilev]; }
+        Vector<RT> const r = (ilev < nlevs-1)
+            ? amrex::Dot(*m_norm_fine_mask[ilev], *x[ilev], 0, ylev, 0, ncomp, nghost, true)
+            : amrex::Dot(*x[ilev], 0, ylev, 0, ncomp, nghost, true);
+        for (int j = 0; j < nys; ++j) { result[j] += r[j]; }
+    }
+    if (!local && !result.empty()) {
+        ParallelAllReduce::Sum(result.data(), int(result.size()),
+                               ParallelContext::CommunicatorSub());
     }
     return result;
 }

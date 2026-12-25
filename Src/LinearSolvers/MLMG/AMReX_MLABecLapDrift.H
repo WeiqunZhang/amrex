@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 
 namespace amrex {
 
@@ -762,9 +763,13 @@ MLABecLapDriftT<MF>::boundaryDrift (int amrlev) const
         auto const& v = reduce_data.value(reduce_op);
         bmax[nv*n+bnd_c] = amrex::get<0>(v);
         bmax[nv*n+neumann_in] = amrex::get<1>(v);
-        for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-            bmax[nv*n+all_c] = std::max(bmax[nv*n+all_c],
-                m_c_coeffs[amrlev][0][idim].norminf(n, 1, IntVect(0), true));
+    }
+    Vector<int> comps(ncomp);
+    std::iota(comps.begin(), comps.end(), 0);
+    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+        auto const cmax = m_c_coeffs[amrlev][0][idim].norminf(comps, IntVect(0), true);
+        for (int n = 0; n < ncomp; ++n) {
+            bmax[nv*n+all_c] = std::max(bmax[nv*n+all_c], cmax[n]);
         }
     }
     ParallelAllReduce::Max(bmax.data(), nv*ncomp, ParallelContext::CommunicatorSub());

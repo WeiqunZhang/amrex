@@ -5,6 +5,9 @@
 #include <AMReX_Concepts.H>
 #include <AMReX_Reduce.H>
 
+#include <algorithm>
+#include <utility>
+
 namespace amrex {
 
 /**
@@ -317,6 +320,15 @@ ParReduce (TypeList<Op> operation_list, TypeList<T> type_list,
 /// \cond DOXYGEN_IGNORE
 namespace Reduce::detail {
 
+// One result for each of ncomp components: result m is the reduction with Op
+// of f(box_no,i,j,k,n), where n is comps[m], or m if comps is null. f returns
+// T or GpuTuple<T>. On CPU up to multi_max components are reduced in one pass,
+// each as in a ParReduce of that component alone. On GPU it is
+// ParReducePerComp, whose sums can differ from those in the last bits.
+template <typename Op, typename T, BaseFabType FAB, typename F>
+Vector<T> ParReduceComps (FabArray<FAB> const& fa, IntVect const& nghost, int const* comps,
+                          int ncomp, F const& f);
+
 // Reduce f(box_no,i,j,k,n) separately for each component n (PerBox false) or
 // for each local box and component (PerBox true, result index box_no*ncomp+n).
 // A class template, so that nvcc can name the function of the device lambdas.
@@ -610,11 +622,16 @@ ParReducePerComp (TypeList<Op> operation_list, TypeList<T> type_list,
                   FabArray<FAB> const& fa, IntVect const& nghost, int ncomp, F&& f)
 {
     amrex::ignore_unused(operation_list,type_list);
+#ifdef AMREX_USE_GPU
     auto const& rt = Reduce::detail::ParReduceComp<false,Op>::template
         eval<typename ReduceData<T>::Type>(fa, nghost, ncomp, std::forward<F>(f));
     Vector<T> r(rt.size());
     for (int i = 0, N = int(rt.size()); i < N; ++i) { r[i] = amrex::get<0>(rt[i]); }
     return r;
+#else
+    // Several components per pass
+    return Reduce::detail::ParReduceComps<Op,T>(fa, nghost, nullptr, ncomp, f);
+#endif
 }
 
 /**
@@ -651,6 +668,267 @@ ParReducePerBoxComp (TypeList<Op> operation_list, TypeList<T> type_list,
         eval<typename ReduceData<T>::Type>(fa, nghost, ncomp, std::forward<F>(f));
     Vector<T> r(rt.size());
     for (int i = 0, N = int(rt.size()); i < N; ++i) { r[i] = amrex::get<0>(rt[i]); }
+    return r;
+}
+
+/// \cond DOXYGEN_IGNORE
+namespace Reduce::detail {
+
+#ifndef AMREX_USE_GPU
+// The N values of cell i of a row. f is called at N places, and the loop over
+// i is only vectorized if all of them are inlined. That is not left to the
+// compiler: these are function objects with forced inlining instead of
+// lambdas, and the function with the loop is flattened.
+template <typename T, typename F>
+struct MultiCell
+{
+    F const& f;
+    int box_no, i, j, k, n;
+    AMREX_FORCE_INLINE
+    T operator() (int m) const noexcept { return f(box_no,i,j,k,n,m); }
+};
+
+template <int N, typename T, typename F>
+struct MultiRow
+{
+    F const& f;
+    int box_no, j, k, n;
+    using Tup = TypeMultiplier<GpuTuple, TypeArray<T,N>>;
+    AMREX_FORCE_INLINE
+    Tup operator() (int i) const noexcept
+    {
+        return tuple_from<Tup>(MultiCell<T,F>{f,box_no,i,j,k,n}, std::make_index_sequence<N>());
+    }
+};
+#endif
+
+template <typename... Ps> // the reduce operator, once for each result
+struct ParReduceMultiImpl
+{
+    static constexpr int N = sizeof...(Ps);
+
+#ifdef AMREX_USE_GPU
+
+    template <typename T, BaseFabType FAB, typename F>
+    static void eval (FabArray<FAB> const& fa, IntVect const& nghost, int ncomp,
+                      F const& f, T* result)
+    {
+        using Tup = TypeMultiplier<GpuTuple, TypeArray<T,N>>;
+        ReduceOps<Ps...> reduce_op;
+        TypeMultiplier<ReduceData, TypeArray<T,N>> reduce_data(reduce_op);
+        reduce_op.eval(fa, nghost, ncomp, reduce_data,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int n) noexcept -> Tup
+        {
+            return tuple_from<Tup>([&] (int m) -> T { return f(box_no,i,j,k,n,m); },
+                                   std::make_index_sequence<N>());
+        });
+        Tup const hv = reduce_data.value(reduce_op);
+        tuple_to_array(hv, result, std::make_index_sequence<N>());
+    }
+
+#else
+
+    template <typename T, typename F>
+    AMREX_FLATTEN
+    static void eval_box (Box const& b, int box_no, int ncomp, F const& f,
+                          Lanes<TypeMultiplier<GpuTuple, TypeArray<T,N>>>& acc,
+                          TypeMultiplier<GpuTuple, TypeArray<T,N>>& rem) noexcept
+    {
+        const auto lo = amrex::lbound(b);
+        const auto hi = amrex::ubound(b);
+        for (int n = 0; n < ncomp; ++n) {
+        for (int k = lo.z; k <= hi.z; ++k) {
+        for (int j = lo.y; j <= hi.y; ++j) {
+            reduce_row<Ps...>(lo.x, hi.x, acc, rem, MultiRow<N,T,F>{f,box_no,j,k,n});
+        }}}
+    }
+
+    // As ReduceOps::eval for a FabArray with components
+    template <typename T, BaseFabType FAB, typename F>
+    static void eval (FabArray<FAB> const& fa, IntVect const& nghost, int ncomp,
+                      F const& f, T* result)
+    {
+        using Tup = TypeMultiplier<GpuTuple, TypeArray<T,N>>;
+        ReduceOps<Ps...> reduce_op;
+        TypeMultiplier<ReduceData, TypeArray<T,N>> reduce_data(reduce_op);
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (!system::regtest_reduction)
+#endif
+        {
+            Tup rem;
+            for_each_init<0,Tup,Ps...>(rem);
+            Lanes<Tup> acc;
+            lanes_set<0>(acc, rem);
+            for (MFIter mfi(fa,true); mfi.isValid(); ++mfi) {
+                eval_box<T>(mfi.growntilebox(nghost), mfi.LocalIndex(), ncomp, f, acc, rem);
+            }
+            auto& rr = reduce_data.reference(OpenMP::get_thread_num());
+            lanes_fold<0,Tup,Ps...>(acc, rr);
+            for_each_local<0,Tup,Ps...>(rr, rem);
+        }
+        Tup const hv = reduce_data.value(reduce_op);
+        tuple_to_array(hv, result, std::make_index_sequence<N>());
+    }
+
+#endif
+};
+
+// One pass with exactly nres results, 1 <= nres <= N
+template <int N, typename Op, typename T, BaseFabType FAB, typename F>
+void ParReduceMultiN (FabArray<FAB> const& fa, IntVect const& nghost, int ncomp, int nres,
+                      F const& f, T* result)
+{
+    if constexpr (N > 1) {
+        if (nres < N) {
+            ParReduceMultiN<N-1,Op>(fa, nghost, ncomp, nres, f, result);
+            return;
+        }
+        TypeMultiplier<ParReduceMultiImpl, TypeArray<Op,N>>::eval(fa, nghost, ncomp, f, result);
+    } else {
+        result[0] = ParReduce(TypeList<Op>{}, TypeList<T>{}, fa, nghost, ncomp,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int n) noexcept -> GpuTuple<T>
+        {
+            return { f(box_no,i,j,k,n,0) };
+        });
+    }
+}
+
+// One pass over fa with nres results, 1 <= nres <= multi_max: result[m] is
+// the reduction of f(box_no,i,j,k,n,m) with Op, for 0 <= m < nres. On CPU
+// each result has the bits of a ParReduce done alone, unless the compiler
+// contracts a*b+c differently in the two loops.
+template <typename Op, typename T, BaseFabType FAB, typename F>
+void ParReduceMulti (FabArray<FAB> const& fa, IntVect const& nghost, int ncomp, int nres,
+                     F const& f, T* result)
+{
+    AMREX_ASSERT(nres >= 1 && nres <= multi_max);
+    ParReduceMultiN<multi_max,Op>(fa, nghost, ncomp, nres, f, result);
+}
+
+// f for component c[m]
+template <typename T, typename F>
+struct CompsKernel
+{
+    F f;
+    GpuArray<int,multi_max> c;
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    T operator() (int box_no, int i, int j, int k, int, int m) const noexcept
+    {
+        GpuTuple<T> const t = f(box_no,i,j,k,c[m]);
+        return amrex::get<0>(t);
+    }
+};
+
+template <typename Op, typename T, BaseFabType FAB, typename F>
+Vector<T> ParReduceComps (FabArray<FAB> const& fa, IntVect const& nghost, int const* comps,
+                          int ncomp, F const& f)
+{
+#ifdef AMREX_USE_GPU
+    if (ncomp > 1 && Gpu::inLaunchRegion()) {
+        Vector<int> hcomps(ncomp);
+        Gpu::DeviceVector<int> dcomps;
+        if (fa.local_size() > 0) { // otherwise nothing runs and waits for the copy
+            for (int m = 0; m < ncomp; ++m) { hcomps[m] = comps ? comps[m] : m; }
+            dcomps.resize(ncomp);
+            Gpu::copyAsync(Gpu::hostToDevice, hcomps.begin(), hcomps.end(), dcomps.begin());
+        }
+        int const* pcomps = dcomps.data();
+        return ParReducePerComp(TypeList<Op>{}, TypeList<T>{}, fa, nghost, ncomp,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int m) noexcept -> GpuTuple<T>
+        {
+            return f(box_no,i,j,k,pcomps[m]);
+        });
+    }
+#endif
+    Vector<T> r(std::max(ncomp,0));
+    for (int n0 = 0; n0 < ncomp; n0 += multi_max) {
+        int const nres = std::min(multi_max, ncomp-n0);
+        if (nres == 1) { // as the functions for one component
+            int const c = comps ? comps[n0] : n0;
+            r[n0] = ParReduce(TypeList<Op>{}, TypeList<T>{}, fa, nghost,
+            [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept -> GpuTuple<T>
+            {
+                return f(box_no,i,j,k,c);
+            });
+        } else {
+            CompsKernel<T,F> kernel{f, {}};
+            for (int m = 0; m < nres; ++m) { kernel.c[m] = comps ? comps[n0+m] : n0+m; }
+            ParReduceMulti<Op>(fa, nghost, 1, nres, kernel, r.data()+n0);
+        }
+    }
+    return r;
+}
+
+// f with the Array4 of FabArray m
+template <typename T, typename MA, typename F>
+struct PerFabArrayKernel
+{
+    F f;
+    GpuArray<MA,multi_max> ma;
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    T operator() (int box_no, int i, int j, int k, int n, int m) const noexcept
+    {
+        return f(box_no,i,j,k,n,ma[m][box_no]);
+    }
+};
+
+}
+/// \endcond
+
+/**
+ * \brief Parallel reduce with a separate result for each MultiFab/FabArray
+ * in a list. The reduce results are local and it's the user's responsibility
+ * if MPI communication is needed.
+ *
+ * Up to 8 FabArrays are reduced in one pass over the data. For example, the
+ * code below computes the sum of the product of a MultiFab x with each
+ * MultiFab in a list.
+ * \code{.cpp}
+ *     auto const& xma = x.const_arrays();
+ *     Vector<Real> r = ParReducePerFabArray(TypeList<ReduceOpSum>{}, TypeList<Real>{},
+ *                                           ys, IntVect(0), x.nComp(),
+ *     [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int n,
+ *                           Array4<Real const> const& y) noexcept -> Real
+ *     {
+ *         return xma[box_no](i,j,k,n) * y(i,j,k,n);
+ *     });
+ * \endcode
+ *
+ * \param operation_list a reduce operator stored in TypeList
+ * \param type_list      the data type of the results stored in TypeList
+ * \param fas    MultiFabs/FabArrays with the same BoxArray and
+ *               DistributionMapping. They specify the iteration space.
+ * \param nghost the number of ghost cells included in the iteration space
+ * \param ncomp  the number of components
+ * \param f      a callable object returning T. It takes five ints (the local
+ *               box index, the spatial indices and the component) and the
+ *               Array4 of one of the FabArrays for that box.
+ *
+ * \return reduction results, one per FabArray (Vector<T>)
+ */
+template <typename Op, typename T, MultiFabLike MF, typename F>
+Vector<T>
+ParReducePerFabArray (TypeList<Op> operation_list, TypeList<T> type_list,
+                      Vector<MF const*> const& fas, IntVect const& nghost, int ncomp,
+                      F const& f)
+{
+    amrex::ignore_unused(operation_list,type_list);
+    auto const nfas = int(fas.size());
+    Vector<T> r(nfas);
+    constexpr int nmax = Reduce::detail::multi_max;
+    for (int j = 0; j < nfas; j += nmax) {
+        int const nres = std::min(nmax, nfas-j);
+        using MA = std::decay_t<decltype(fas[0]->const_arrays())>; // MultiArray4
+        GpuArray<MA,nmax> ma{};
+        for (int m = 0; m < nres; ++m) {
+            AMREX_ASSERT(fas[j+m]->boxArray() == fas[0]->boxArray());
+            AMREX_ASSERT(fas[j+m]->DistributionMap() == fas[0]->DistributionMap());
+            AMREX_ASSERT(fas[j+m]->nGrowVect().allGE(nghost));
+            ma[m] = fas[j+m]->const_arrays();
+        }
+        Reduce::detail::ParReduceMulti<Op>(*fas[j], nghost, ncomp, nres,
+            Reduce::detail::PerFabArrayKernel<T,MA,F>{f,ma}, r.data()+j);
+    }
     return r;
 }
 

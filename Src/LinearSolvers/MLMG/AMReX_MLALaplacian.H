@@ -6,6 +6,8 @@
 #include <AMReX_MLALap_K.H>
 #include <AMReX_MultiFabUtil.H>
 
+#include <numeric>
+
 namespace amrex {
 
 /**
@@ -416,9 +418,12 @@ MLALaplacianT<MF>::setSPScale ()
         // Estimate of the max diagonal of each component on the AMR levels,
         // one reduction
         Vector<RT> diag(m_ncomp, RT(0.0));
+        Vector<int> comps(m_ncomp);
+        std::iota(comps.begin(), comps.end(), 0);
         for (int alev = 0; alev < this->m_num_amr_levels; ++alev) {
+            auto const amax = m_a_coeffs[alev][0].norminf(comps, IntVect(0), true);
             for (int n = 0; n < m_ncomp; ++n) {
-                RT d = std::abs(m_a_scalar) * m_a_coeffs[alev][0].norminf(n, 1, IntVect(0), true);
+                RT d = std::abs(m_a_scalar) * amax[n];
                 for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
                     if (idim == this->info.hidden_direction) { continue; }
                     RT const dxinv = RT(1.0) / this->m_geom[alev][0].CellSize(idim);

@@ -12,6 +12,8 @@
 #include "AMReX_NVector_MultiFab.H"
 #include <AMReX_ParallelContext.H>
 #include <AMReX_ParallelReduce.H>
+#include <algorithm>
+#include <numeric>
 #include <type_traits>
 
 namespace amrex::sundials {
@@ -419,23 +421,14 @@ amrex::Real N_VMin_MultiFab(N_Vector x)
     amrex::MultiFab *mf_x = amrex::sundials::getMFptr(x);
     int ncomp = mf_x->nComp();
 
-    int startComp = 0;
     int nghost = 0;  // ghost zones not included in min
 
-    amrex::Real min = mf_x->min(startComp, nghost);
+    amrex::Vector<int> comps(ncomp);
+    std::iota(comps.begin(), comps.end(), 0);
 
-    // continue with rest of comps
-    for (int c = 1; c < ncomp; ++c)
-    {
-         amrex::Real comp_min = mf_x->min(c, nghost); // comp c, no ghost zones
-         if (comp_min < min)
-         {
-            min = comp_min;
-         }
-    }
-
-    // no reduction needed, done in multifab
-    return min;
+    // one pass over the data and one reduction for all comps
+    amrex::Vector<amrex::Real> const comp_min = mf_x->min(comps, nghost);
+    return *std::min_element(comp_min.begin(), comp_min.end());
 }
 
 amrex::Real NormHelper_NVector_MultiFab(N_Vector a_x, N_Vector a_w, N_Vector id, int use_id, bool rms)
@@ -485,19 +478,16 @@ amrex::Real N_VL1Norm_MultiFab(N_Vector x)
     amrex::MultiFab *mf_x = amrex::sundials::getMFptr(x);
     int ncomp = mf_x->nComp();
 
-    int startComp = 0;
     int nghost = 0;  // ghost zones not included in norm
 
-    amrex::Real sum = mf_x->norm1(startComp, nghost);
+    amrex::Vector<int> comps(ncomp);
+    std::iota(comps.begin(), comps.end(), 0);
 
-    // continue with rest of comps
-    for (int c = 1; c < ncomp; ++c)
-    {
-         amrex::Real comp_sum = mf_x->norm1(c, nghost);
-         sum += comp_sum;
+    // one pass over the data and one reduction for all comps
+    amrex::Real sum = 0;
+    for (amrex::Real comp_sum : mf_x->norm1(comps, nghost)) {
+        sum += comp_sum;
     }
-
-    // no reduction needed, it was done in multifab
     return sum;
 }
 
