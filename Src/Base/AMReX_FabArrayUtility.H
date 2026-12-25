@@ -7,6 +7,7 @@
 #include <AMReX_LayoutData.H>
 #include <AMReX_Print.H>
 #include <AMReX_ParReduce.H>
+#include <algorithm>
 #include <limits>
 
 /**
@@ -2208,6 +2209,101 @@ void Saxpy (MF& dst, typename MF::value_type a, MF const& src, int scomp, int dc
     MF::Saxpy(dst, a, src, scomp, dcomp, ncomp, nghost);
 }
 
+/// \cond DOXYGEN_IGNORE
+namespace detail {
+    //! dst += a[0]*src[0] + ... + a[nsrc-1]*src[nsrc-1] in one kernel for exactly nsrc FabArrays, 1 <= nsrc <= N
+    template <int N, MultiFabLike MF>
+    void SaxpyN (MF& dst, typename MF::value_type const* a, MF const* const* src, int nsrc,
+                 int scomp, int dcomp, int ncomp, IntVect const& nghost)
+    {
+        if constexpr (N > 1) {
+            if (nsrc < N) {
+                SaxpyN<N-1>(dst, a, src, nsrc, scomp, dcomp, ncomp, nghost);
+                return;
+            }
+        }
+        using T = typename MF::value_type;
+        GpuArray<T,N> c;
+        for (int m = 0; m < N; ++m) {
+            AMREX_ASSERT(src[m] != &dst);
+            AMREX_ASSERT(dst.boxArray() == src[m]->boxArray());
+            AMREX_ASSERT(dst.DistributionMap() == src[m]->DistributionMap());
+            AMREX_ASSERT(src[m]->nGrowVect().allGE(nghost));
+            c[m] = a[m];
+        }
+#ifdef AMREX_USE_GPU
+        if (Gpu::inLaunchRegion() && dst.isFusingCandidate()) {
+            auto const& dma = dst.arrays();
+            GpuArray<MultiArray4<T const>,N> sma;
+            for (int m = 0; m < N; ++m) { sma[m] = src[m]->const_arrays(); }
+            ParallelFor(dst, nghost, ncomp,
+            [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int n) noexcept
+            {
+                T r = dma[box_no](i,j,k,dcomp+n);
+                for (int m = 0; m < N; ++m) { r += c[m] * sma[m][box_no](i,j,k,scomp+n); }
+                dma[box_no](i,j,k,dcomp+n) = r;
+            });
+        } else
+#endif
+        {
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+            for (MFIter mfi(dst,TilingIfNotGPU()); mfi.isValid(); ++mfi)
+            {
+                const Box& bx = mfi.growntilebox(nghost);
+                if (bx.ok()) {
+                    auto const& dfab = dst.array(mfi);
+                    GpuArray<Array4<T const>,N> sfab;
+                    for (int m = 0; m < N; ++m) { sfab[m] = src[m]->const_array(mfi); }
+                    AMREX_HOST_DEVICE_PARALLEL_FOR_4D( bx, ncomp, i, j, k, n,
+                    {
+                        T r = dfab(i,j,k,dcomp+n);
+                        for (int m = 0; m < N; ++m) { r += c[m] * sfab[m](i,j,k,scomp+n); }
+                        dfab(i,j,k,dcomp+n) = r;
+                    });
+                }
+            }
+        }
+    }
+}
+/// \endcond
+
+/**
+ * \brief dst += a[0]*src[0] + a[1]*src[1] + ..., with up to 8 FabArrays per kernel
+ *
+ * The terms are added in this order.
+ *
+ * \param dst    FabArray updated in place. It must not be one of \p src.
+ * \param a      coefficients, one for each FabArray in \p src
+ * \param src    FabArrays with the same BoxArray and DistributionMapping as \p dst
+ * \param scomp  starting component of the FabArrays in \p src
+ * \param dcomp  starting component of \p dst
+ * \param ncomp  number of components
+ * \param nghost number of ghost cells
+ */
+template <MultiFabLike MF>
+void Saxpy (MF& dst, Vector<typename MF::value_type> const& a, Vector<MF const*> const& src,
+            int scomp, int dcomp, int ncomp, IntVect const& nghost)
+{
+    AMREX_ASSERT(a.size() == src.size());
+    AMREX_ASSERT(dst.nGrowVect().allGE(nghost));
+
+    BL_PROFILE("amrex::Saxpy()");
+
+    auto const nsrc = int(src.size());
+    constexpr int nmax = 8;
+    for (int j = 0; j < nsrc; j += nmax) {
+        detail::SaxpyN<nmax>(dst, a.data()+j, src.data()+j, std::min(nmax, nsrc-j),
+                             scomp, dcomp, ncomp, nghost);
+    }
+#ifdef AMREX_USE_GPU
+    if (nsrc > 0 && Gpu::inLaunchRegion() && dst.isFusingCandidate()) {
+        Gpu::streamSyncUnlessNoSync();
+    }
+#endif
+}
+
 //! dst = src + a * dst
 template <MultiFabLike MF>
 void Xpay (MF& dst, typename MF::value_type a, MF const& src, int scomp, int dcomp,
@@ -2334,6 +2430,21 @@ void Saxpy (Array<MF,N>& dst, typename MF::value_type a,
     [[maybe_unused]] Gpu::DeferredSyncRegion deferred_sync{};
     for (std::size_t i = 0; i < N; ++i) {
         MF::Saxpy(dst[i], a, src[i], scomp, dcomp, ncomp, nghost);
+    }
+}
+
+//! dst += a[0]*src[0] + a[1]*src[1] + ..., with up to 8 terms per kernel
+template <MultiFabLike MF, std::size_t N>
+void Saxpy (Array<MF,N>& dst, Vector<typename MF::value_type> const& a,
+            Vector<Array<MF,N> const*> const& src, int scomp, int dcomp, int ncomp,
+            IntVect const& nghost)
+{
+    [[maybe_unused]] Gpu::DeferredSyncRegion deferred_sync{};
+    auto const nsrc = int(src.size());
+    Vector<MF const*> s(nsrc);
+    for (std::size_t i = 0; i < N; ++i) {
+        for (int m = 0; m < nsrc; ++m) { s[m] = &((*src[m])[i]); }
+        amrex::Saxpy(dst[i], a, s, scomp, dcomp, ncomp, nghost);
     }
 }
 

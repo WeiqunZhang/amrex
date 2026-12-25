@@ -125,6 +125,15 @@ public:
     static void increment (VEC& lhs, VEC const& rhs, RT a);
 
     /**
+     * \brief Add several scaled vectors: `lhs += sum_j a[j] * (*basis[j])`.
+     *
+     * \param lhs   Accumulation target. It must not be one of \p basis.
+     * \param basis Source vectors.
+     * \param a     Scalar multipliers, one for each vector in \p basis.
+     */
+    static void increments (VEC& lhs, Vector<VEC const*> const& basis, Vector<RT> const& a);
+
+    /**
      * \brief Form a linear combination: `lhs = a * rhs_a + b * rhs_b`.
      *
      * \param lhs    Destination vector written in place.
@@ -272,6 +281,18 @@ void GMRESMLMGT<MF>::increment (VEC& lhs, VEC const& rhs, RT a)
     auto nlevels = int(lhs.size());
     for (int ilev = 0; ilev < nlevels; ++ilev) {
         Saxpy(lhs[ilev], a, rhs[ilev], 0, 0, nComp(lhs[ilev]), IntVect(0));
+    }
+}
+
+template <typename MF>
+void GMRESMLMGT<MF>::increments (VEC& lhs, Vector<VEC const*> const& basis, Vector<RT> const& a)
+{
+    auto nlevels = int(lhs.size());
+    auto nvecs = int(basis.size());
+    Vector<MF const*> rhs(nvecs);
+    for (int ilev = 0; ilev < nlevels; ++ilev) {
+        for (int j = 0; j < nvecs; ++j) { rhs[j] = &((*basis[j])[ilev]); }
+        Saxpy(lhs[ilev], a, rhs, 0, 0, nComp(lhs[ilev]), IntVect(0));
     }
 }
 
