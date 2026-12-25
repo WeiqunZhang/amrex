@@ -984,6 +984,23 @@ public:
     sum (int comp, IntVect const& nghost, bool local = false) const;
 
     /**
+    * \brief Returns the sum of each component in \p comps
+    *
+    * Result m is that of sum(comps[m], nghost, local), up to roundoff on
+    * GPU, with one MPI reduction for all components.
+    *
+    * \param comps  components
+    * \param nghost number of ghost cells
+    * \param local  If true, MPI communication is skipped.
+    * \warning Unless \p local is true, this routine performs an MPI collective
+    * and every rank in the current active MPI communicator must participate.
+    */
+    template <typename F=FAB>
+    requires (BaseFabType<F>)
+    Vector<typename F::value_type>
+    sum (const Vector<int>& comps, IntVect const& nghost, bool local = false) const;
+
+    /**
     * \brief This function copies data from src to this FabArray.  Each FAB
     * in fa is intersected with all FABs in this FabArray and a copy
     * is performed on the region of intersection.  The intersection
@@ -1754,6 +1771,24 @@ public:
     requires (BaseFabType<F>)
     typename F::value_type
     norminf (int comp, int ncomp, IntVect const& nghost, bool local = false,
+             [[maybe_unused]] bool ignore_covered = false) const;
+
+    /**
+     * \ingroup amrex_fabarray_communication
+     * \brief Return the infinity norm of each component in \p comps.  A NaN
+     * counts as infinity.
+     *
+     * \param comps          components
+     * \param nghost         number of ghost cells
+     * \param local          If true, MPI communication is skipped.
+     * \param ignore_covered ignore covered cells. Only relevant for cell-centered EB data.
+     * \warning Unless \p local is true, this routine performs an MPI collective
+     * and every rank in the current active MPI communicator must participate.
+     */
+    template <typename F=FAB>
+    requires (BaseFabType<F>)
+    Vector<typename F::value_type>
+    norminf (const Vector<int>& comps, IntVect const& nghost, bool local = false,
              [[maybe_unused]] bool ignore_covered = false) const;
 
     /**
@@ -3018,6 +3053,43 @@ FabArray<FAB>::sum (int comp, IntVect const& nghost, bool local) const
 
     if (!local) {
         ParallelAllReduce::Sum(sm, ParallelContext::CommunicatorSub());
+    }
+
+    return sm;
+}
+
+template <class FAB>
+template <class F>
+requires (BaseFabType<F>)
+Vector<typename F::value_type>
+FabArray<FAB>::sum (const Vector<int>& comps, IntVect const& nghost, bool local) const
+{
+    BL_PROFILE("FabArray::sum(comps)");
+
+    using T = typename FAB::value_type;
+    auto const n = int(comps.size());
+    Vector<T> sm;
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion())
+#endif
+    {
+        auto const& ma = this->const_arrays();
+        sm = Reduce::detail::ParReduceComps<ReduceOpSum,T>(*this, nghost, comps.data(), n,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int comp) noexcept -> T
+        {
+            return ma[box_no](i,j,k,comp);
+        });
+    }
+#ifdef AMREX_USE_GPU
+    else {
+        for (int comp : comps) {
+            sm.push_back(this->sum(comp, nghost, true));
+        }
+    }
+#endif
+
+    if (!local && n > 0) {
+        ParallelAllReduce::Sum(sm.data(), n, ParallelContext::CommunicatorSub());
     }
 
     return sm;
@@ -4320,6 +4392,70 @@ FabArray<FAB>::norminf (int comp, int ncomp, IntVect const& nghost, bool local,
 
     if (!local) {
         ParallelAllReduce::Max(nm0, ParallelContext::CommunicatorSub());
+    }
+
+    return nm0;
+}
+
+template <class FAB>
+template <typename F>
+requires (BaseFabType<F>)
+Vector<typename F::value_type>
+FabArray<FAB>::norminf (const Vector<int>& comps, IntVect const& nghost, bool local,
+                        [[maybe_unused]] bool ignore_covered) const
+{
+    BL_PROFILE("FabArray::norminf(comps)");
+
+    using RT = typename F::value_type;
+    auto const n = int(comps.size());
+    Vector<RT> nm0;
+    Math::detail::AbsNanToInf<RT> const absinf{};
+
+    bool eb_covered = false;
+#ifdef AMREX_USE_EB
+    eb_covered = this->is_cell_centered() && this->hasEBFabFactory() && ignore_covered;
+#endif
+
+#ifdef AMREX_USE_GPU
+    if (Gpu::notInLaunchRegion()) {
+        for (int comp : comps) {
+            nm0.push_back(this->norminf(comp, 1, nghost, true, ignore_covered));
+        }
+    } else
+#endif
+    if (eb_covered) {
+#ifdef AMREX_USE_EB
+        const auto& ebfactory = dynamic_cast<EBFArrayBoxFactory const&>(this->Factory());
+        auto const& flagsma = ebfactory.getMultiEBCellFlagFab().const_arrays();
+        auto const& ma = this->const_arrays();
+        nm0 = Reduce::detail::ParReduceComps<ReduceOpMax,RT>(*this, nghost, comps.data(), n,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int comp) noexcept -> RT
+        {
+#ifdef AMREX_USE_GPU
+            return flagsma[box_no](i,j,k).isCovered() ? RT(0.0) : absinf(ma[box_no](i,j,k,comp));
+#else // as in norminf for one result
+            RT v = ma[box_no](i,j,k,comp);
+            v = flagsma[box_no](i,j,k).isCovered() ? RT(0.0) : v;
+            return absinf(v);
+#endif
+        });
+#endif
+    } else if (n > 0 && this->local_size() > 0) {
+        auto const& ma = this->const_arrays();
+        nm0 = Reduce::detail::ParReduceComps<ReduceOpMax,RT>(*this, nghost, comps.data(), n,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int comp) noexcept -> RT
+        {
+            return absinf(ma[box_no](i,j,k,comp));
+        });
+    } else {
+        nm0.resize(n, RT(0.0));
+    }
+
+    // The reductions return lowest() if this rank has no cells
+    for (auto& x : nm0) { x = std::max(x, RT(0.0)); }
+
+    if (!local && n > 0) {
+        ParallelAllReduce::Max(nm0.data(), n, ParallelContext::CommunicatorSub());
     }
 
     return nm0;

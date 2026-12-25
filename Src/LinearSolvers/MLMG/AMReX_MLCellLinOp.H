@@ -13,6 +13,8 @@
 #include <AMReX_MLLinOp_F.H>
 #endif
 
+#include <numeric>
+
 namespace amrex {
 
 /**
@@ -2585,7 +2587,9 @@ MLCellLinOpT<MF>::getSolvabilityOffset (int amrlev, int mglev, MF const& rhs) co
     computeVolInv();
 
     const int ncomp = this->getNComp();
-    Vector<RT> offset(ncomp);
+    Vector<int> comps(ncomp);
+    std::iota(comps.begin(), comps.end(), 0);
+    Vector<RT> offset;
 
 #ifdef AMREX_USE_EB
     const auto *factory = dynamic_cast<EBFArrayBoxFactory const*>(this->Factory(amrlev,mglev));
@@ -2593,10 +2597,7 @@ MLCellLinOpT<MF>::getSolvabilityOffset (int amrlev, int mglev, MF const& rhs) co
     {
         if constexpr (std::is_same<MF,MultiFab>()) {
             const MultiFab& vfrac = factory->getVolFrac();
-            for (int c = 0; c < ncomp; ++c) {
-                offset[c] = amrex::Dot(rhs, c, vfrac, 0, 1, IntVect(0), true)
-                    * m_volinv[amrlev][mglev];
-            }
+            offset = amrex::Dot(rhs, comps, vfrac, 0, IntVect(0), true);
         } else {
             amrex::Abort("TODO: MLMG with EB only works with MultiFab");
         }
@@ -2604,10 +2605,9 @@ MLCellLinOpT<MF>::getSolvabilityOffset (int amrlev, int mglev, MF const& rhs) co
     else
 #endif
     {
-        for (int c = 0; c < ncomp; ++c) {
-            offset[c] = rhs.sum(c,IntVect(0),true) * m_volinv[amrlev][mglev];
-        }
+        offset = rhs.sum(comps, IntVect(0), true);
     }
+    for (auto& x : offset) { x *= m_volinv[amrlev][mglev]; }
 
     ParallelAllReduce::Sum(offset.data(), ncomp, ParallelContext::CommunicatorSub());
 

@@ -5,6 +5,8 @@
 #include <AMReX_MLCellABecLap.H>
 #include <AMReX_MLABecLap_K.H>
 
+#include <numeric>
+
 namespace amrex {
 
 /**
@@ -574,17 +576,21 @@ MLABecLaplacianT<MF>::setSPScale (RT a_scalar)
         // Estimate of the max diagonal of each component on the AMR levels,
         // one reduction
         Vector<RT> diag(m_ncomp, RT(0.0));
+        Vector<int> comps(m_ncomp);
+        std::iota(comps.begin(), comps.end(), 0);
         for (int alev = 0; alev < this->m_num_amr_levels; ++alev) {
             RT const da = std::abs(m_a_scalar) * m_a_coeffs[alev][0].norminf(0, 1, IntVect(0), true);
-            for (int n = 0; n < m_ncomp; ++n) {
-                RT d = da;
-                for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-                    if (idim == this->info.hidden_direction) { continue; }
-                    RT const dxinv = RT(1.0) / this->m_geom[alev][0].CellSize(idim);
-                    d += std::abs(m_b_scalar) * m_b_coeffs[alev][0][idim].norminf(n, 1, IntVect(0), true)
-                        * RT(2.0)*dxinv*dxinv;
+            Vector<RT> d(m_ncomp, da);
+            for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                if (idim == this->info.hidden_direction) { continue; }
+                RT const dxinv = RT(1.0) / this->m_geom[alev][0].CellSize(idim);
+                auto const bmax = m_b_coeffs[alev][0][idim].norminf(comps, IntVect(0), true);
+                for (int n = 0; n < m_ncomp; ++n) {
+                    d[n] += std::abs(m_b_scalar) * bmax[n] * RT(2.0)*dxinv*dxinv;
                 }
-                diag[n] = std::max(diag[n], d);
+            }
+            for (int n = 0; n < m_ncomp; ++n) {
+                diag[n] = std::max(diag[n], d[n]);
             }
         }
         ParallelAllReduce::Max(diag.data(), m_ncomp, ParallelContext::CommunicatorSub());

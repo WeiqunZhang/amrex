@@ -2173,6 +2173,11 @@ operations on a :cpp:`MultiFab` or between :cpp:`MultiFab`\ s  built with the
       // int      ng   : number of ghost cells involved in this operation
       //                 mfdst and mfsrc may have more ghost cells
 
+Reductions such as :cpp:`min`, :cpp:`max`, :cpp:`sum`, :cpp:`norminf`,
+:cpp:`norm1` and :cpp:`norm2` also take a list of components, e.g.,
+:cpp:`mf.min(Vector<int>{0,1,2})`, and return a :cpp:`Vector` with one result
+for each of them.  This is faster than one call for each component.
+
 The infinity norm, :cpp:`mf.norminf(comp, ncomp, nghost)`, counts a NaN as
 infinity, so a NaN in the data always shows up in the norm.  To test single
 values, use :cpp:`amrex::isnan`, :cpp:`amrex::isinf` and

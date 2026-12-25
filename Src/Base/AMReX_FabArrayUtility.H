@@ -2001,6 +2001,61 @@ Dot (MF const& x, int xcomp, Vector<MF const*> const& ys, int ycomp, int ncomp,
 }
 
 /**
+ * \brief Compute dot products of several components of a FabArray with one
+ * component of another
+ *
+ * Result m is that of Dot for component xcomps[m] of x and component ycomp
+ * of y, up to roundoff on GPU. There is one MPI reduction for all of them.
+ *
+ * \param x      first FabArray
+ * \param xcomps components of x
+ * \param y      second FabArray
+ * \param ycomp  component of y
+ * \param nghost number of ghost cells
+ * \param local  If true, MPI communication is skipped.
+ */
+template <BaseFabType FAB>
+Vector<typename FAB::value_type>
+Dot (FabArray<FAB> const& x, Vector<int> const& xcomps, FabArray<FAB> const& y, int ycomp,
+     IntVect const& nghost, bool local = false)
+{
+    BL_ASSERT(x.boxArray() == y.boxArray());
+    BL_ASSERT(x.DistributionMap() == y.DistributionMap());
+    BL_ASSERT(x.nGrowVect().allGE(nghost) && y.nGrowVect().allGE(nghost));
+
+    BL_PROFILE("amrex::Dot()");
+
+    using T = typename FAB::value_type;
+    auto const n = int(xcomps.size());
+    Vector<T> sm;
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion())
+#endif
+    {
+        auto const& xma = x.const_arrays();
+        auto const& yma = y.const_arrays();
+        sm = Reduce::detail::ParReduceComps<ReduceOpSum,T>(x, nghost, xcomps.data(), n,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int xcomp) noexcept -> T
+        {
+            return xma[box_no](i,j,k,xcomp) * yma[box_no](i,j,k,ycomp);
+        });
+    }
+#ifdef AMREX_USE_GPU
+    else {
+        for (int xcomp : xcomps) {
+            sm.push_back(Dot(x, xcomp, y, ycomp, 1, nghost, true));
+        }
+    }
+#endif
+
+    if (!local && n > 0) {
+        ParallelAllReduce::Sum(sm.data(), n, ParallelContext::CommunicatorSub());
+    }
+
+    return sm;
+}
+
+/**
  * \brief Compute dot product of FabArray with itself
  *
  * \param x      FabArray

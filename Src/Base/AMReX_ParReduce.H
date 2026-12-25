@@ -320,6 +320,15 @@ ParReduce (TypeList<Op> operation_list, TypeList<T> type_list,
 /// \cond DOXYGEN_IGNORE
 namespace Reduce::detail {
 
+// One result for each of ncomp components: result m is the reduction with Op
+// of f(box_no,i,j,k,n), where n is comps[m], or m if comps is null. f returns
+// T or GpuTuple<T>. On CPU up to multi_max components are reduced in one pass,
+// each as in a ParReduce of that component alone. On GPU it is
+// ParReducePerComp, whose sums can differ from those in the last bits.
+template <typename Op, typename T, BaseFabType FAB, typename F>
+Vector<T> ParReduceComps (FabArray<FAB> const& fa, IntVect const& nghost, int const* comps,
+                          int ncomp, F const& f);
+
 // Reduce f(box_no,i,j,k,n) separately for each component n (PerBox false) or
 // for each local box and component (PerBox true, result index box_no*ncomp+n).
 // A class template, so that nvcc can name the function of the device lambdas.
@@ -613,11 +622,16 @@ ParReducePerComp (TypeList<Op> operation_list, TypeList<T> type_list,
                   FabArray<FAB> const& fa, IntVect const& nghost, int ncomp, F&& f)
 {
     amrex::ignore_unused(operation_list,type_list);
+#ifdef AMREX_USE_GPU
     auto const& rt = Reduce::detail::ParReduceComp<false,Op>::template
         eval<typename ReduceData<T>::Type>(fa, nghost, ncomp, std::forward<F>(f));
     Vector<T> r(rt.size());
     for (int i = 0, N = int(rt.size()); i < N; ++i) { r[i] = amrex::get<0>(rt[i]); }
     return r;
+#else
+    // Several components per pass
+    return Reduce::detail::ParReduceComps<Op,T>(fa, nghost, nullptr, ncomp, f);
+#endif
 }
 
 /**
@@ -789,6 +803,60 @@ void ParReduceMulti (FabArray<FAB> const& fa, IntVect const& nghost, int ncomp, 
 {
     AMREX_ASSERT(nres >= 1 && nres <= multi_max);
     ParReduceMultiN<multi_max,Op>(fa, nghost, ncomp, nres, f, result);
+}
+
+// f for component c[m]
+template <typename T, typename F>
+struct CompsKernel
+{
+    F f;
+    GpuArray<int,multi_max> c;
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    T operator() (int box_no, int i, int j, int k, int, int m) const noexcept
+    {
+        GpuTuple<T> const t = f(box_no,i,j,k,c[m]);
+        return amrex::get<0>(t);
+    }
+};
+
+template <typename Op, typename T, BaseFabType FAB, typename F>
+Vector<T> ParReduceComps (FabArray<FAB> const& fa, IntVect const& nghost, int const* comps,
+                          int ncomp, F const& f)
+{
+#ifdef AMREX_USE_GPU
+    if (ncomp > 1 && Gpu::inLaunchRegion()) {
+        Vector<int> hcomps(ncomp);
+        Gpu::DeviceVector<int> dcomps;
+        if (fa.local_size() > 0) { // otherwise nothing runs and waits for the copy
+            for (int m = 0; m < ncomp; ++m) { hcomps[m] = comps ? comps[m] : m; }
+            dcomps.resize(ncomp);
+            Gpu::copyAsync(Gpu::hostToDevice, hcomps.begin(), hcomps.end(), dcomps.begin());
+        }
+        int const* pcomps = dcomps.data();
+        return ParReducePerComp(TypeList<Op>{}, TypeList<T>{}, fa, nghost, ncomp,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k, int m) noexcept -> GpuTuple<T>
+        {
+            return f(box_no,i,j,k,pcomps[m]);
+        });
+    }
+#endif
+    Vector<T> r(std::max(ncomp,0));
+    for (int n0 = 0; n0 < ncomp; n0 += multi_max) {
+        int const nres = std::min(multi_max, ncomp-n0);
+        if (nres == 1) { // as the functions for one component
+            int const c = comps ? comps[n0] : n0;
+            r[n0] = ParReduce(TypeList<Op>{}, TypeList<T>{}, fa, nghost,
+            [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept -> GpuTuple<T>
+            {
+                return f(box_no,i,j,k,c);
+            });
+        } else {
+            CompsKernel<T,F> kernel{f, {}};
+            for (int m = 0; m < nres; ++m) { kernel.c[m] = comps ? comps[n0+m] : n0+m; }
+            ParReduceMulti<Op>(fa, nghost, 1, nres, kernel, r.data()+n0);
+        }
+    }
+    return r;
 }
 
 // f with the Array4 of FabArray m
