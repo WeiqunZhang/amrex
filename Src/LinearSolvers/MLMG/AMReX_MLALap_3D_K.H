@@ -21,13 +21,15 @@ void mlalap_adotx (int i, int j, int k, int n, Array4<RT> const& y,
         - dhz * (x(i,j,k-1,n) - RT(2.0)*x(i,j,k,n) + x(i,j,k+1,n));
 }
 
+//! y = A x. With \p b, y = b - A x.
 template <typename RT>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mlalap_adotx (Box const& box, Array4<RT> const& y,
                    Array4<RT const> const& x,
                    Array4<RT const> const& a,
                    GpuArray<RT,AMREX_SPACEDIM> const& dxinv,
-                   RT alpha, RT beta, int ncomp) noexcept
+                   RT alpha, RT beta, int ncomp,
+                   Array4<RT const> const& b = Array4<RT const>{}) noexcept
 {
     const RT dhx = beta*dxinv[0]*dxinv[0];
     const RT dhy = beta*dxinv[1]*dxinv[1];
@@ -35,6 +37,23 @@ void mlalap_adotx (Box const& box, Array4<RT> const& y,
 
     const auto lo = amrex::lbound(box);
     const auto hi = amrex::ubound(box);
+
+    if (b) {
+        for (int n = 0; n < ncomp; ++n) {
+            for         (int k = lo.z; k <= hi.z; ++k) {
+                for     (int j = lo.y; j <= hi.y; ++j) {
+                    AMREX_PRAGMA_SIMD
+                    for (int i = lo.x; i <= hi.x; ++i) {
+                        y(i,j,k,n) = b(i,j,k,n) - (alpha*a(i,j,k,n)*x(i,j,k,n)
+                            - dhx * (x(i-1,j,k,n) - RT(2.0)*x(i,j,k,n) + x(i+1,j,k,n))
+                            - dhy * (x(i,j-1,k,n) - RT(2.0)*x(i,j,k,n) + x(i,j+1,k,n))
+                            - dhz * (x(i,j,k-1,n) - RT(2.0)*x(i,j,k,n) + x(i,j,k+1,n)));
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (int n = 0; n < ncomp; ++n) {
         for         (int k = lo.z; k <= hi.z; ++k) {

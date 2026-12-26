@@ -34,18 +34,31 @@ void mlalap_adotx_m (int i, int, int, int n, Array4<RT> const& y,
                - rel*(x(i  ,0,0,n) - x(i-1,0,0,n)));
 }
 
+//! y = A x. With \p b, y = b - A x.
 template <typename RT>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mlalap_adotx (Box const& box, Array4<RT> const& y,
                    Array4<RT const> const& x,
                    Array4<RT const> const& a,
                    GpuArray<RT,AMREX_SPACEDIM> const& dxinv,
-                   RT alpha, RT beta, int ncomp) noexcept
+                   RT alpha, RT beta, int ncomp,
+                   Array4<RT const> const& b = Array4<RT const>{}) noexcept
 {
     const RT dhx = beta*dxinv[0]*dxinv[0];
 
     const auto lo = amrex::lbound(box);
     const auto hi = amrex::ubound(box);
+
+    if (b) {
+        for (int n = 0; n < ncomp; ++n) {
+            AMREX_PRAGMA_SIMD
+            for (int i = lo.x; i <= hi.x; ++i) {
+                y(i,0,0,n) = b(i,0,0,n) - (alpha*a(i,0,0,n)*x(i,0,0,n)
+                    - dhx * (x(i+1,0,0,n) - RT(2.)*x(i,0,0,n) + x(i-1,0,0,n)));
+            }
+        }
+        return;
+    }
 
     for (int n = 0; n < ncomp; ++n) {
         AMREX_PRAGMA_SIMD
@@ -56,6 +69,7 @@ void mlalap_adotx (Box const& box, Array4<RT> const& y,
     }
 }
 
+//! y = A x. With \p b, y = b - A x.
 template <typename RT>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mlalap_adotx_m (Box const& box, Array4<RT> const& y,
@@ -63,12 +77,28 @@ void mlalap_adotx_m (Box const& box, Array4<RT> const& y,
                      Array4<RT const> const& a,
                      GpuArray<RT,AMREX_SPACEDIM> const& dxinv,
                      RT alpha, RT beta,
-                     RT dx, RT probxlo, int ncomp) noexcept
+                     RT dx, RT probxlo, int ncomp,
+                     Array4<RT const> const& b = Array4<RT const>{}) noexcept
 {
     const RT dhx = beta*dxinv[0]*dxinv[0];
 
     const auto lo = amrex::lbound(box);
     const auto hi = amrex::ubound(box);
+
+    if (b) {
+        for (int n = 0; n < ncomp; ++n) {
+            AMREX_PRAGMA_SIMD
+            for (int i = lo.x; i <= hi.x; ++i) {
+                RT rel = (probxlo + i   *dx) * (probxlo + i   *dx);
+                RT rer = (probxlo +(i+1)*dx) * (probxlo +(i+1)*dx);
+                RT rc  = (probxlo +(i+RT(.5))*dx) * (probxlo +(i+RT(.5))*dx);
+                y(i,0,0,n) = b(i,0,0,n) - (alpha*a(i,0,0,n)*x(i,0,0,n)*rc
+                    - dhx * (rer*(x(i+1,0,0,n) - x(i  ,0,0,n))
+                           - rel*(x(i  ,0,0,n) - x(i-1,0,0,n))));
+            }
+        }
+        return;
+    }
 
     for (int n = 0; n < ncomp; ++n) {
         AMREX_PRAGMA_SIMD
