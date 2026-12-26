@@ -405,6 +405,12 @@ void
 MLCurlCurl::apply (int amrlev, int mglev, MF& out, MF& in, BCMode /*bc_mode*/,
                    StateMode /*s_mode*/, const MLMGBndryT<MF>* /*bndry*/) const
 {
+    apply_doit(amrlev, mglev, out, in, nullptr);
+}
+
+void
+MLCurlCurl::apply_doit (int amrlev, int mglev, MF& out, MF& in, MF const* rhs) const
+{
     applyBC(amrlev, mglev, in, CurlCurlStateType::x);
 
     auto dxinv = this->m_geom[amrlev][mglev].InvCellSizeArray();
@@ -449,6 +455,12 @@ MLCurlCurl::apply (int amrlev, int mglev, MF& out, MF& in, BCMode /*bc_mode*/,
         AMREX_D_TERM(int const ngx = out[0].nGrow(0);,
                      int const ngy = out[1].nGrow(1);,
                      int const ngz = out[2].nGrow(2);)
+        MultiArray4<Real const> xrhs, yrhs, zrhs;
+        if (rhs) {
+            xrhs = (*rhs)[0].const_arrays();
+            yrhs = (*rhs)[1].const_arrays();
+            zrhs = (*rhs)[2].const_arrays();
+        }
         ParallelFor(out[0], IndexType::TheNodeType(),
         [=] AMREX_GPU_DEVICE (int bno, int i, int j, int k)
         {
@@ -463,6 +475,7 @@ MLCurlCurl::apply (int amrlev, int mglev, MF& out, MF& in, BCMode /*bc_mode*/,
                     } else {
                         mlcurlcurl_adotx_x(i,j,k,xout[bno],xin[bno],yin[bno],zin[bno],beta,adxinv);
                     }
+                    if (xrhs) { xout[bno](i,j,k) = xrhs[bno](i,j,k) - xout[bno](i,j,k); }
                 }
             }
 #if (AMREX_SPACEDIM >= 2)
@@ -487,6 +500,7 @@ MLCurlCurl::apply (int amrlev, int mglev, MF& out, MF& in, BCMode /*bc_mode*/,
 #endif
                                           );
                     }
+                    if (yrhs) { yout[bno](i,j,k) = yrhs[bno](i,j,k) - yout[bno](i,j,k); }
                 }
             }
 #if (AMREX_SPACEDIM == 3)
@@ -511,6 +525,7 @@ MLCurlCurl::apply (int amrlev, int mglev, MF& out, MF& in, BCMode /*bc_mode*/,
 #endif
                                           );
                     }
+                    if (zrhs) { zout[bno](i,j,k) = zrhs[bno](i,j,k) - zout[bno](i,j,k); }
                 }
             }
         });
@@ -656,6 +671,9 @@ MLCurlCurl::apply (int amrlev, int mglev, MF& out, MF& in, BCMode /*bc_mode*/,
             });
         }
     }
+
+    // One pass is not faster on CPU.
+    if (rhs) { compresid(amrlev, mglev, out, *rhs); }
 }
 
 void MLCurlCurl::smooth (int amrlev, int mglev, MF& sol, const MF& rhs,
@@ -909,8 +927,7 @@ void MLCurlCurl::solutionResidual (int amrlev, MF& resid, MF& x, const MF& b,
 {
     BL_PROFILE("MLCurlCurl::solutionResidual()");
     const int mglev = 0;
-    apply(amrlev, mglev, resid, x, BCMode::Inhomogeneous, StateMode::Solution);
-    compresid(amrlev, mglev, resid, b);
+    apply_doit(amrlev, mglev, resid, x, &b);
 }
 
 void MLCurlCurl::correctionResidual (int amrlev, int mglev, MF& resid, MF& x,
@@ -918,42 +935,12 @@ void MLCurlCurl::correctionResidual (int amrlev, int mglev, MF& resid, MF& x,
                                      const MF* crse_bcdata)
 {
     AMREX_ALWAYS_ASSERT(bc_mode != BCMode::Inhomogeneous && crse_bcdata == nullptr);
-    apply(amrlev, mglev, resid, x, BCMode::Homogeneous, StateMode::Correction);
-    compresid(amrlev, mglev, resid, b);
+    apply_doit(amrlev, mglev, resid, x, &b);
 }
 
 void MLCurlCurl::compresid (int amrlev, int mglev, MF& resid, MF const& b) const
 {
     auto dinfo = getDirichletInfo(amrlev,mglev);
-
-#ifdef AMREX_USE_GPU
-    if (Gpu::inLaunchRegion()) {
-        // One launch over the nodes of all boxes, as in apply.
-        GpuArray<MultiArray4<Real>,3> const rma{resid[0].arrays(), resid[1].arrays(),
-                                                resid[2].arrays()};
-        GpuArray<MultiArray4<Real const>,3> const bma{b[0].const_arrays(), b[1].const_arrays(),
-                                                      b[2].const_arrays()};
-        IntVect const ng{AMREX_D_DECL(resid[0].nGrow(0), resid[1].nGrow(1), resid[2].nGrow(2))};
-        ParallelFor(resid[0], IndexType::TheNodeType(),
-        [=] AMREX_GPU_DEVICE (int bno, int i, int j, int k)
-        {
-            IntVect const iv(AMREX_D_DECL(i,j,k));
-            for (int idim = 0; idim < 3; ++idim) {
-                auto const& r = rma[idim][bno];
-                if (idim < AMREX_SPACEDIM && iv[idim] >= r.end.vect[idim] - ng[idim]) {
-                    continue;
-                }
-                if (dinfo.is_dirichlet_edge(idim,i,j,k)) {
-                    r(i,j,k) = Real(0.0);
-                } else {
-                    r(i,j,k) = bma[idim][bno](i,j,k) - r(i,j,k);
-                }
-            }
-        });
-        if (!Gpu::inNoSyncRegion()) { Gpu::streamSynchronize(); }
-        return;
-    }
-#endif
 
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())

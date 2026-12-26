@@ -291,6 +291,12 @@ public :
     void update () final;
     //! Apply the nodal Laplacian to \p in at (\p amrlev,\p mglev).
     void Fapply (int amrlev, int mglev, MF& out, const MF& in) const final;
+    //! One-pass residual on (\p amrlev,\p mglev); see MLNodeLinOpT::Fresidual.
+    void Fresidual (int amrlev, int mglev, MF& resid, const MF& in, const MF& b,
+                    bool zero_dirichlet) const final;
+    // public for cuda. out = L(in), or the residual if rhs is not null
+    void apply_doit (int amrlev, int mglev, MF& out, const MF& in, const MF* rhs,
+                     bool zero_dirichlet) const;
     /**
      * \brief Execute the smoother on (\p amrlev,\p mglev).
      *

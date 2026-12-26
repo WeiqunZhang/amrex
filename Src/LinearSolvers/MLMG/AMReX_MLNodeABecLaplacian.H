@@ -91,6 +91,12 @@ public:
 
     //! Apply the nodal ABec operator on (\p amrlev,\p mglev) to \p in and store the result in \p out.
     void Fapply (int amrlev, int mglev, MultiFab& out, const MultiFab& in) const final;
+    //! One-pass residual on (\p amrlev,\p mglev); see MLNodeLinOpT::Fresidual.
+    void Fresidual (int amrlev, int mglev, MultiFab& resid, const MultiFab& in, const MultiFab& b,
+                    bool zero_dirichlet) const final;
+    // public for cuda. out = L(in), or the residual if rhs is not null
+    void apply_doit (int amrlev, int mglev, MultiFab& out, const MultiFab& in, const MultiFab* rhs,
+                     bool zero_dirichlet) const;
     /**
      * \brief Execute a smoothing sweep on (\p amrlev,\p mglev).
      *

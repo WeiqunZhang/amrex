@@ -1,5 +1,6 @@
 #include <AMReX_MLNodeLaplacian.H>
 #include <AMReX_MLNodeLap_K.H>
+#include <AMReX_MLNodeLinOp_K.H>
 #include <AMReX_MultiFabUtil.H>
 
 #ifdef AMREX_USE_EB
@@ -222,7 +223,23 @@ void
 MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) const
 {
     BL_PROFILE("MLNodeLaplacian::Fapply()");
+    apply_doit(amrlev, mglev, out, in, nullptr, false);
+}
 
+template <typename MF>
+void
+MLNodeLaplacianT<MF>::Fresidual (int amrlev, int mglev, MF& resid, const MF& in,
+                                 const MF& b, bool zero_dirichlet) const
+{
+    BL_PROFILE("MLNodeLaplacian::Fresidual()");
+    apply_doit(amrlev, mglev, resid, in, &b, zero_dirichlet);
+}
+
+template <typename MF>
+void
+MLNodeLaplacianT<MF>::apply_doit (int amrlev, int mglev, MF& out, const MF& in,
+                                  const MF* rhs, bool zero_dirichlet) const
+{
     const auto& sigma = m_sigma[amrlev][mglev];
     const auto& stencil = m_stencil[amrlev][mglev];
     const auto dxinvarr = this->toRT(this->m_geom[amrlev][mglev].InvCellSizeArray());
@@ -238,13 +255,16 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
         auto xarr_ma = in.const_arrays();
         auto yarr_ma = out.arrays();
         auto dmskarr_ma = dmsk.const_arrays();
+        nodelap_detail::NodeResidAll<RT> resid{.b = {}, .zero_dirichlet = zero_dirichlet};
+        if (rhs) { resid.b = rhs->const_arrays(); }
 
         if (this->m_coarsening_strategy == CoarseningStrategy::RAP)
         {
             auto stenarr_ma = stencil->const_arrays();
             ParallelFor(out, [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k) noexcept
             {
-                yarr_ma[box_no](i,j,k) = mlndlap_adotx_sten(i,j,k,xarr_ma[box_no],stenarr_ma[box_no],dmskarr_ma[box_no]);
+                RT const ax = mlndlap_adotx_sten(i,j,k,xarr_ma[box_no],stenarr_ma[box_no],dmskarr_ma[box_no]);
+                yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
             });
         }
         else if (sigma[0] == nullptr)
@@ -253,9 +273,11 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
             ParallelFor(out, [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k) noexcept
             {
 #if (AMREX_SPACEDIM == 2)
-                yarr_ma[box_no](i,j,k) = mlndlap_adotx_c(i,j,k,xarr_ma[box_no],const_sigma,dmskarr_ma[box_no], is_rz, dxinvarr);
+                RT const ax = mlndlap_adotx_c(i,j,k,xarr_ma[box_no],const_sigma,dmskarr_ma[box_no], is_rz, dxinvarr);
+                yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
 #else
-                yarr_ma[box_no](i,j,k) = mlndlap_adotx_c(i,j,k,xarr_ma[box_no],const_sigma,dmskarr_ma[box_no], dxinvarr);
+                RT const ax = mlndlap_adotx_c(i,j,k,xarr_ma[box_no],const_sigma,dmskarr_ma[box_no], dxinvarr);
+                yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
 #endif
             });
         }
@@ -268,11 +290,13 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
             ParallelFor(out, [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k) noexcept
             {
 #if (AMREX_SPACEDIM == 2)
-                yarr_ma[box_no](i,j,k) = mlndlap_adotx_ha(i,j,k,xarr_ma[box_no],AMREX_D_DECL(sxarr_ma[box_no],syarr_ma[box_no],szarr_ma[box_no]), dmskarr_ma[box_no],
+                RT const ax = mlndlap_adotx_ha(i,j,k,xarr_ma[box_no],AMREX_D_DECL(sxarr_ma[box_no],syarr_ma[box_no],szarr_ma[box_no]), dmskarr_ma[box_no],
                                                is_rz, dxinvarr);
+                yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
 #else
-                yarr_ma[box_no](i,j,k) = mlndlap_adotx_ha(i,j,k,xarr_ma[box_no],AMREX_D_DECL(sxarr_ma[box_no],syarr_ma[box_no],szarr_ma[box_no]), dmskarr_ma[box_no],
+                RT const ax = mlndlap_adotx_ha(i,j,k,xarr_ma[box_no],AMREX_D_DECL(sxarr_ma[box_no],syarr_ma[box_no],szarr_ma[box_no]), dmskarr_ma[box_no],
                                                dxinvarr);
+                yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
 #endif
             });
         }
@@ -282,9 +306,11 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
             ParallelFor(out, [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k) noexcept
             {
 #if (AMREX_SPACEDIM == 2)
-                yarr_ma[box_no](i,j,k) = mlndlap_adotx_aa(i,j,k,xarr_ma[box_no],sarr_ma[box_no],dmskarr_ma[box_no], is_rz, dxinvarr);
+                RT const ax = mlndlap_adotx_aa(i,j,k,xarr_ma[box_no],sarr_ma[box_no],dmskarr_ma[box_no], is_rz, dxinvarr);
+                yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
 #else
-                yarr_ma[box_no](i,j,k) = mlndlap_adotx_aa(i,j,k,xarr_ma[box_no],sarr_ma[box_no],dmskarr_ma[box_no], dxinvarr);
+                RT const ax = mlndlap_adotx_aa(i,j,k,xarr_ma[box_no],sarr_ma[box_no],dmskarr_ma[box_no], dxinvarr);
+                yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
 #endif
             });
         }
@@ -301,13 +327,16 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
             Array4<RT const> const& xarr = in.const_array(mfi);
             Array4<RT> const& yarr = out.array(mfi);
             Array4<int const> const& dmskarr = dmsk.const_array(mfi);
+            nodelap_detail::NodeResid<RT> const resid
+                {.b = rhs ? rhs->const_array(mfi) : Array4<RT const>{}, .zero_dirichlet = zero_dirichlet};
 
             if (this->m_coarsening_strategy == CoarseningStrategy::RAP)
             {
                 Array4<RT const> const& stenarr = stencil->const_array(mfi);
                 amrex::LoopConcurrentOnCpu(bx, [&] (int i, int j, int k) noexcept
                 {
-                    yarr(i,j,k) = mlndlap_adotx_sten(i,j,k,xarr,stenarr,dmskarr);
+                    RT const ax = mlndlap_adotx_sten(i,j,k,xarr,stenarr,dmskarr);
+                    yarr(i,j,k) = resid(i,j,k,ax,dmskarr);
                 });
             }
             else if (sigma[0] == nullptr)
@@ -316,12 +345,14 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
 #if (AMREX_SPACEDIM == 2)
                 amrex::LoopConcurrentOnCpu(bx, [&] (int i, int j, int k) noexcept
                 {
-                    yarr(i,j,k) = mlndlap_adotx_c(i,j,k,xarr,const_sigma,dmskarr, is_rz, dxinvarr);
+                    RT const ax = mlndlap_adotx_c(i,j,k,xarr,const_sigma,dmskarr, is_rz, dxinvarr);
+                    yarr(i,j,k) = resid(i,j,k,ax,dmskarr);
                 });
 #else
                 amrex::LoopConcurrentOnCpu(bx, [&] (int i, int j, int k) noexcept
                 {
-                    yarr(i,j,k) = mlndlap_adotx_c(i,j,k,xarr,const_sigma,dmskarr, dxinvarr);
+                    RT const ax = mlndlap_adotx_c(i,j,k,xarr,const_sigma,dmskarr, dxinvarr);
+                    yarr(i,j,k) = resid(i,j,k,ax,dmskarr);
                 });
 #endif
             }
@@ -334,14 +365,16 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
 #if (AMREX_SPACEDIM == 2)
                 amrex::LoopConcurrentOnCpu(bx, [&] (int i, int j, int k) noexcept
                 {
-                    yarr(i,j,k) = mlndlap_adotx_ha(i,j,k,xarr,AMREX_D_DECL(sxarr,syarr,szarr), dmskarr,
+                    RT const ax = mlndlap_adotx_ha(i,j,k,xarr,AMREX_D_DECL(sxarr,syarr,szarr), dmskarr,
                                                    is_rz, dxinvarr);
+                    yarr(i,j,k) = resid(i,j,k,ax,dmskarr);
                 });
 #else
                 amrex::LoopConcurrentOnCpu(bx, [&] (int i, int j, int k) noexcept
                 {
-                    yarr(i,j,k) = mlndlap_adotx_ha(i,j,k,xarr,AMREX_D_DECL(sxarr,syarr,szarr), dmskarr,
+                    RT const ax = mlndlap_adotx_ha(i,j,k,xarr,AMREX_D_DECL(sxarr,syarr,szarr), dmskarr,
                                                    dxinvarr);
+                    yarr(i,j,k) = resid(i,j,k,ax,dmskarr);
                 });
 #endif
             }
@@ -351,12 +384,14 @@ MLNodeLaplacianT<MF>::Fapply (int amrlev, int mglev, MF& out, const MF& in) cons
 #if (AMREX_SPACEDIM == 2)
                 amrex::LoopConcurrentOnCpu(bx, [&] (int i, int j, int k) noexcept
                 {
-                    yarr(i,j,k) = mlndlap_adotx_aa(i,j,k,xarr,sarr,dmskarr, is_rz, dxinvarr);
+                    RT const ax = mlndlap_adotx_aa(i,j,k,xarr,sarr,dmskarr, is_rz, dxinvarr);
+                    yarr(i,j,k) = resid(i,j,k,ax,dmskarr);
                 });
 #else
                 amrex::LoopConcurrentOnCpu(bx, [&] (int i, int j, int k) noexcept
                 {
-                    yarr(i,j,k) = mlndlap_adotx_aa(i,j,k,xarr,sarr,dmskarr, dxinvarr);
+                    RT const ax = mlndlap_adotx_aa(i,j,k,xarr,sarr,dmskarr, dxinvarr);
+                    yarr(i,j,k) = resid(i,j,k,ax,dmskarr);
                 });
 #endif
            }
@@ -1618,6 +1653,8 @@ template void MLNodeLaplacianT<MultiFab>::averageDownCoeffs ();
 template void MLNodeLaplacianT<MultiFab>::averageDownCoeffsToCoarseAmrLevel (int);
 template void MLNodeLaplacianT<MultiFab>::averageDownCoeffsSameAmrLevel (int);
 template void MLNodeLaplacianT<MultiFab>::Fapply (int, int, MultiFab&, const MultiFab&) const;
+template void MLNodeLaplacianT<MultiFab>::Fresidual (int, int, MultiFab&, const MultiFab&, const MultiFab&, bool) const;
+template void MLNodeLaplacianT<MultiFab>::apply_doit (int, int, MultiFab&, const MultiFab&, const MultiFab*, bool) const;
 template void MLNodeLaplacianT<MultiFab>::Fsmooth (int, int, MultiFab&, const MultiFab&) const;
 template void MLNodeLaplacianT<MultiFab>::updateVelocity (const Vector<MultiFab*>&,
                                                           const Vector<MultiFab const*>&) const;
@@ -1631,6 +1668,8 @@ template void MLNodeLaplacianT<fMultiFab>::averageDownCoeffs ();
 template void MLNodeLaplacianT<fMultiFab>::averageDownCoeffsToCoarseAmrLevel (int);
 template void MLNodeLaplacianT<fMultiFab>::averageDownCoeffsSameAmrLevel (int);
 template void MLNodeLaplacianT<fMultiFab>::Fapply (int, int, fMultiFab&, const fMultiFab&) const;
+template void MLNodeLaplacianT<fMultiFab>::Fresidual (int, int, fMultiFab&, const fMultiFab&, const fMultiFab&, bool) const;
+template void MLNodeLaplacianT<fMultiFab>::apply_doit (int, int, fMultiFab&, const fMultiFab&, const fMultiFab*, bool) const;
 template void MLNodeLaplacianT<fMultiFab>::Fsmooth (int, int, fMultiFab&, const fMultiFab&) const;
 template void MLNodeLaplacianT<fMultiFab>::updateVelocity (const Vector<fMultiFab*>&,
                                                            const Vector<fMultiFab const*>&) const;
