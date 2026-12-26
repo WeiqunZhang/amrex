@@ -487,6 +487,20 @@ private:
 
     RT m_normalization_threshold = RT(1.e-8);
 
+    //! Work arrays of reflux on the coarse/fine boundary only, in the coarse
+    //! index space. Kept so that the communication metadata stay cached.
+    struct CFNodes {
+        std::unique_ptr<MF> fine; //!< on the faces of the fine grids; null if no boundary
+        std::unique_ptr<MF> crse; //!< on the coarse grids, disjoint in a grid
+        Vector<int> fgrid; //!< local index of the fine grid for each local box of fine
+        Vector<int> cgrid; //!< local index of the coarse grid for each local box of crse
+        Gpu::DeviceVector<int> fgrid_dv;
+        Gpu::DeviceVector<int> cgrid_dv;
+    };
+    Vector<CFNodes> m_cf_nodes; // per coarse AMR level
+
+    void buildCFNodes ();
+
 #ifdef AMREX_USE_EB
     // they could be MultiCutFab
     Vector<std::unique_ptr<MF> > m_integral;

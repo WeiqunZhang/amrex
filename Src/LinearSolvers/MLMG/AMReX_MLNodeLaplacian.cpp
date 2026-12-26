@@ -106,6 +106,8 @@ MLNodeLaplacianT<MF>::define (const Vector<Geometry>& a_geom,
     m_is_rz = this->m_geom[0][0].IsRZ();
 #endif
 
+    buildCFNodes();
+
     // Mixed precision needs sigma coarsening, and neither it nor the single
     // precision operator has EB.
     if (this->info.mixed_precision || !std::is_same_v<MF,MultiFab>) {

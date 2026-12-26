@@ -783,6 +783,130 @@ MLNodeLaplacianT<MF>::compSyncResidualFine (MF& sync_resid, const MF& phi, const
 
 template <typename MF>
 void
+MLNodeLaplacianT<MF>::buildCFNodes ()
+{
+    m_cf_nodes.clear();
+#if (AMREX_SPACEDIM > 1)
+    BL_PROFILE("MLNodeLaplacian::buildCFNodes()");
+
+    // Define patch on the boxes bl and find the local index in mf of the grid
+    // of each local box.
+    auto make_patch = [] (BoxList&& bl, Vector<int>&& owner, Vector<int> const& grid,
+                          iMultiFab const& mf, std::unique_ptr<MF>& patch,
+                          Vector<int>& hv, Gpu::DeviceVector<int>& dv)
+    {
+        patch = std::make_unique<MF>(BoxArray(std::move(bl)), DistributionMapping(std::move(owner)),
+                                     1, 0, MFInfo().SetAllocSingleChunk(true));
+        for (int const K : patch->IndexArray()) { hv.push_back(mf.localindex(grid[K])); }
+        dv.resize(hv.size());
+        Gpu::copy(Gpu::hostToDevice, hv.begin(), hv.end(), dv.begin());
+    };
+
+    m_cf_nodes.resize(this->m_num_amr_levels-1);
+    for (int amrlev = 0; amrlev < this->m_num_amr_levels-1; ++amrlev)
+    {
+        auto& cf = m_cf_nodes[amrlev];
+        Geometry const& geom = this->m_geom[amrlev][0];
+        Box const& domain = geom.growPeriodicDomain(1);
+        BoxArray const& cfba = amrex::coarsen(this->m_grids[amrlev+1][0],
+                                              this->AMRRefRatio(amrlev));
+
+        // Faces of the fine grids that touch a cell not covered by the fine
+        // level. The faces of a grid are disjoint, so that a node is added once.
+        BoxList bl(IndexType::TheNodeType());
+        Vector<int> grid, owner;
+        for (int K = 0, N = static_cast<int>(cfba.size()); K < N; ++K) {
+            Box rest = amrex::surroundingNodes(cfba[K]);
+            for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                for (int const i : {rest.smallEnd(idim), rest.bigEnd(idim)}) {
+                    Box face = rest;
+                    face.setRange(idim, i);
+                    Box const cells = Box(face.smallEnd()-1, face.bigEnd()) & domain;
+                    if (cfba.complementIn(cells, geom.periodicity()).isNotEmpty()) {
+                        bl.push_back(face);
+                        grid.push_back(K);
+                        owner.push_back(this->m_dmap[amrlev+1][0][K]);
+                    }
+                }
+                rest.grow(idim, -1);
+                if (!rest.ok()) { break; }
+            }
+        }
+        if (bl.isEmpty()) { continue; }
+        make_patch(std::move(bl), std::move(owner), grid, *this->m_dirichlet_mask[amrlev+1][0],
+                   cf.fine, cf.fgrid, cf.fgrid_dv);
+
+        BoxArray const& fba = cf.fine->boxArray();
+        bl = BoxList(IndexType::TheNodeType());
+        grid.clear();
+        owner = Vector<int>();
+        auto const& pshifts = geom.periodicity().shiftIntVect();
+        std::vector<std::pair<int,Box>> isects;
+        BoxArray const& cba = this->m_grids[amrlev][0];
+        for (int K = 0, N = static_cast<int>(cba.size()); K < N; ++K) {
+            Box const& ndbx = amrex::surroundingNodes(cba[K]);
+            BoxList pieces; // removeOverlap needs the cell type
+            for (auto const& iv : pshifts) {
+                fba.intersections(ndbx+iv, isects);
+                for (auto const& is : isects) {
+                    pieces.push_back(Box(is.second.smallEnd()-iv, is.second.bigEnd()-iv));
+                }
+            }
+            if (pieces.isEmpty()) { continue; }
+            BoxArray ba(std::move(pieces));
+            ba.removeOverlap();
+            for (int n = 0, M = static_cast<int>(ba.size()); n < M; ++n) {
+                Box const b = ba[n];
+                bl.push_back(Box(b.smallEnd(), b.bigEnd(), IntVect(1)));
+                grid.push_back(K);
+                owner.push_back(this->m_dmap[amrlev][0][K]);
+            }
+        }
+        make_patch(std::move(bl), std::move(owner), grid, *this->m_dirichlet_mask[amrlev][0],
+                   cf.crse, cf.cgrid, cf.cgrid_dv);
+    }
+#endif
+}
+
+#if (AMREX_SPACEDIM > 1)
+namespace {
+    // Call f(n,i,j,k) for the nodes of mf, where n is the local index of the
+    // box. One kernel for all boxes on GPU.
+    template <typename MF, typename F>
+    void for_all_boxes (MF const& mf, F const& f)
+    {
+#ifdef AMREX_USE_GPU
+        if (Gpu::inLaunchRegion()) {
+            ParallelFor(mf, f);
+            Gpu::streamSyncUnlessNoSync();
+        } else
+#endif
+        {
+#ifdef AMREX_USE_OMP
+#pragma omp parallel
+#endif
+            for (MFIter mfi(mf,true); mfi.isValid(); ++mfi) {
+                int const n = mfi.LocalIndex();
+                amrex::LoopOnCpu(mfi.tilebox(), [&] (int i, int j, int k)
+                {
+                    f(n,i,j,k);
+                });
+            }
+        }
+    }
+
+    // The valid box of a nodal fab without ghost nodes.
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    Box nodal_box (Array4<int const> const& a) noexcept
+    {
+        Box const b(a);
+        return Box(b.smallEnd(), b.bigEnd(), IntVect(1));
+    }
+}
+#endif
+
+template <typename MF>
+void
 MLNodeLaplacianT<MF>::reflux (int crse_amrlev,
                               MF& res, const MF& crse_sol, const MF& crse_rhs,
                               MF& a_fine_res, MF& fine_sol, const MF& fine_rhs) const
@@ -847,262 +971,236 @@ MLNodeLaplacianT<MF>::reflux (int crse_amrlev,
     }
     MF& fine_res = (tmp_fine_res) ? *tmp_fine_res :  a_fine_res;
 
+    if (this->m_coarsening_strategy == CoarseningStrategy::RAP) {
+        // The restriction reads nodes outside a Neumann boundary.
+        fine_res.setDomainBndry(RT(0.0), fgeom);
+    }
     fine_res.FillBoundary(fgeom.periodicity());
 
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion() && fine_res_for_coarse.isFusingCandidate())
+    {
+        auto const& cma = fine_res_for_coarse.arrays();
+        auto const& fma = fine_res.const_arrays();
+        auto const& mma = fdmsk.const_arrays();
+        if (this->m_coarsening_strategy != CoarseningStrategy::Sigma) {
+            auto const& stma = stencil->const_arrays();
+            ParallelFor(fine_res_for_coarse,
+            [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
+            {
+                mlndlap_restriction_rap(i,j,k,cma[b],fma[b],stma[b],mma[b]);
+            });
+        } else if (amrrr == 2) {
+            ParallelFor(fine_res_for_coarse,
+            [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
+            {
+                mlndlap_restriction<2>(i,j,k,cma[b],fma[b],mma[b],f_nd_domain,lobc,hibc);
+            });
+        } else {
+            ParallelFor(fine_res_for_coarse,
+            [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) noexcept
+            {
+                mlndlap_restriction<4>(i,j,k,cma[b],fma[b],mma[b],f_nd_domain,lobc,hibc);
+            });
+        }
+        Gpu::streamSyncUnlessNoSync();
+    }
+    else
+#endif
+    {
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (Gpu::notInLaunchRegion())
 #endif
-    for (MFIter mfi(fine_res_for_coarse, TilingIfNotGPU()); mfi.isValid(); ++mfi)
-    {
-        const Box& bx = mfi.tilebox();
-        Array4<RT> const& cfab = fine_res_for_coarse.array(mfi);
-        Array4<RT const> const& ffab = fine_res.const_array(mfi);
-        Array4<int const> const& mfab = fdmsk.const_array(mfi);
-        if (this->m_coarsening_strategy == CoarseningStrategy::Sigma) {
-            if (amrrr == 2) {
-                AMREX_HOST_DEVICE_PARALLEL_FOR_3D(bx, i, j, k,
-                {
-                    mlndlap_restriction<2>(i,j,k,cfab,ffab,mfab,f_nd_domain,lobc,hibc);
-                });
+        for (MFIter mfi(fine_res_for_coarse, TilingIfNotGPU()); mfi.isValid(); ++mfi)
+        {
+            const Box& bx = mfi.tilebox();
+            Array4<RT> const& cfab = fine_res_for_coarse.array(mfi);
+            Array4<RT const> const& ffab = fine_res.const_array(mfi);
+            Array4<int const> const& mfab = fdmsk.const_array(mfi);
+            if (this->m_coarsening_strategy == CoarseningStrategy::Sigma) {
+                if (amrrr == 2) {
+                    AMREX_HOST_DEVICE_PARALLEL_FOR_3D(bx, i, j, k,
+                    {
+                        mlndlap_restriction<2>(i,j,k,cfab,ffab,mfab,f_nd_domain,lobc,hibc);
+                    });
+                } else {
+                    AMREX_HOST_DEVICE_PARALLEL_FOR_3D(bx, i, j, k,
+                    {
+                        mlndlap_restriction<4>(i,j,k,cfab,ffab,mfab,f_nd_domain,lobc,hibc);
+                    });
+                }
             } else {
+                Array4<RT const> const& stfab = stencil->const_array(mfi);
                 AMREX_HOST_DEVICE_PARALLEL_FOR_3D(bx, i, j, k,
                 {
-                    mlndlap_restriction<4>(i,j,k,cfab,ffab,mfab,f_nd_domain,lobc,hibc);
+                    mlndlap_restriction_rap(i,j,k,cfab,ffab,stfab,mfab);
                 });
             }
-        } else {
-            Array4<RT const> const& stfab = stencil->const_array(mfi);
-            AMREX_HOST_DEVICE_PARALLEL_FOR_3D(bx, i, j, k,
-            {
-                mlndlap_restriction_rap(i,j,k,cfab,ffab,stfab,mfab);
-            });
         }
     }
     res.ParallelCopy(fine_res_for_coarse, cgeom.periodicity());
 
-    MF fine_contrib(amrex::coarsen(fba, amrrr), fdm, 1, 0, MFInfo().SetArena(The_Async_Arena()));
-
-    const auto& fsigma = m_sigma[crse_amrlev+1][0][0];
-
-    MFItInfo mfi_info;
-    if (Gpu::notInLaunchRegion()) { mfi_info.EnableTiling().SetDynamic(true); }
-#ifdef AMREX_USE_OMP
-#pragma omp parallel if (Gpu::notInLaunchRegion())
-#endif
-    for (MFIter mfi(fine_contrib,mfi_info); mfi.isValid(); ++mfi)
+    // The rest changes only the nodes on the coarse/fine boundary.
+    auto const& cf = m_cf_nodes[crse_amrlev];
+    if (cf.fine)
     {
-        const Box& cbx = mfi.tilebox();
-        const Box& fvbx = amrex::refine(mfi.validbox(),amrrr);
-        const Box& cc_fvbx = amrex::enclosedCells(fvbx);
+        [[maybe_unused]] RT const const_sigma = m_const_sigma;
 
-        Array4<RT> const& farr = fine_contrib.array(mfi);
-        Array4<RT const> const& resarr = fine_res.const_array(mfi);
-        Array4<RT const> const& rhsarr = fine_rhs.const_array(mfi);
-        Array4<RT const> const& solarr = fine_sol.const_array(mfi);
-        Array4<int const> const& marr = fdmsk.const_array(mfi);
-
-        if (fsigma) {
-            Array4<RT const> const& sigarr = fsigma->const_array(mfi);
-            const bool aniso_sigma = m_use_mapped && (fsigma != nullptr)
-                && (this->m_coarsening_strategy != CoarseningStrategy::RAP)
-                AMREX_D_TERM(, && (m_sigma[crse_amrlev+1][0][1] != nullptr),
-                             && (m_sigma[crse_amrlev+1][0][2] != nullptr));
-            AMREX_D_TERM(,
-                         Array4<RT const> syarr = aniso_sigma
-                             ? m_sigma[crse_amrlev+1][0][1]->const_array(mfi) : Array4<RT const>{};,
-                         Array4<RT const> szarr = aniso_sigma
-                             ? m_sigma[crse_amrlev+1][0][2]->const_array(mfi) : Array4<RT const>{};)
-#if (AMREX_SPACEDIM == 2)
-            if (aniso_sigma) {
-                if (amrrr == 2) {
-                    AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                    {
-                        mlndlap_Ax_fine_contrib_ha<2>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                      sigarr,syarr,marr,is_rz,fdxinv);
-                    });
-                } else {
-                    AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                    {
-                        mlndlap_Ax_fine_contrib_ha<4>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                      sigarr,syarr,marr,is_rz,fdxinv);
-                    });
-                }
-            } else if (amrrr == 2) {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib<2>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                               sigarr,marr,is_rz,fdxinv);
-                });
-            } else {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib<4>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                               sigarr,marr,is_rz,fdxinv);
-                });
-            }
-#elif (AMREX_SPACEDIM == 3)
-            if (aniso_sigma) {
-                if (amrrr == 2) {
-                    AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                    {
-                        mlndlap_Ax_fine_contrib_ha<2>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                      sigarr,syarr,szarr,marr,fdxinv);
-                    });
-                } else {
-                    AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                    {
-                        mlndlap_Ax_fine_contrib_ha<4>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                      sigarr,syarr,szarr,marr,fdxinv);
-                    });
-                }
-            } else if (amrrr == 2) {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib<2>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                               sigarr,marr,fdxinv);
-                });
-            } else {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib<4>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                               sigarr,marr,fdxinv);
-                });
-            }
-#endif
-        } else {
-            RT const_sigma = m_const_sigma;
-#if (AMREX_SPACEDIM == 2)
-            if (amrrr == 2) {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib_cs<2>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                  const_sigma,marr,is_rz,fdxinv);
-                });
-            } else {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib_cs<4>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                  const_sigma,marr,is_rz,fdxinv);
-                });
-            }
-#elif (AMREX_SPACEDIM == 3)
-            if (amrrr == 2) {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib_cs<2>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                  const_sigma,marr,fdxinv);
-                });
-            } else {
-                AMREX_HOST_DEVICE_FOR_3D(cbx, i, j, k,
-                {
-                    mlndlap_Ax_fine_contrib_cs<4>(i,j,k,fvbx,cc_fvbx,farr,resarr,rhsarr,solarr,
-                                                  const_sigma,marr,fdxinv);
-                });
-            }
-#endif
-        }
-    }
-
-    MF fine_contrib_on_crse(crse_sol.boxArray(), crse_sol.DistributionMap(), 1, 0,
-                            MFInfo().SetArena(The_Async_Arena()));
-    fine_contrib_on_crse.setVal(0.0);
-    fine_contrib_on_crse.ParallelAdd(fine_contrib, cgeom.periodicity());
-
-    const iMultiFab& cdmsk = *this->m_dirichlet_mask[crse_amrlev][0];
-    const auto& nd_mask     = this->m_nd_fine_mask[crse_amrlev];
-    const auto& cc_mask     = this->m_cc_fine_mask[crse_amrlev];
-    const auto& has_fine_bndry = this->m_has_fine_bndry[crse_amrlev];
-
-    const auto& csigma = m_sigma[crse_amrlev][0][0];
-    const bool aniso_csigma = m_use_mapped && (csigma != nullptr)
-        && (this->m_coarsening_strategy != CoarseningStrategy::RAP)
-        AMREX_D_TERM(, && (m_sigma[crse_amrlev][0][1] != nullptr),
-                     && (m_sigma[crse_amrlev][0][2] != nullptr));
-
-#ifdef AMREX_USE_OMP
-#pragma omp parallel if (Gpu::notInLaunchRegion())
-#endif
-    for (MFIter mfi(res,mfi_info); mfi.isValid(); ++mfi)
-    {
-        if ((*has_fine_bndry)[mfi])
+        MF& fine_contrib = *cf.fine;
         {
-            const Box& bx = mfi.tilebox();
-            Array4<RT> const& resarr = res.array(mfi);
-            Array4<RT const> const& csolarr = crse_sol.const_array(mfi);
-            Array4<RT const> const& crhsarr = crse_rhs.const_array(mfi);
-            Array4<int const> const& cdmskarr = cdmsk.const_array(mfi);
-            Array4<int const> const& ndmskarr = nd_mask->const_array(mfi);
-            Array4<int const> const& ccmskarr = cc_mask->const_array(mfi);
-            Array4<RT const> const& fcocarr = fine_contrib_on_crse.const_array(mfi);
-
-            if (csigma) {
-                Array4<RT const> const& csigarr = csigma->const_array(mfi);
-                AMREX_D_TERM(,
-                             Array4<RT const> csigyarr = aniso_csigma
-                                 ? m_sigma[crse_amrlev][0][1]->const_array(mfi) : Array4<RT const>{};,
-                             Array4<RT const> csigzarr = aniso_csigma
-                                 ? m_sigma[crse_amrlev][0][2]->const_array(mfi) : Array4<RT const>{};)
+            int const* fgrid = Gpu::inLaunchRegion() ? cf.fgrid_dv.data() : cf.fgrid.data();
+            auto const& fcon = fine_contrib.arrays();
+            auto const& fres = fine_res.const_arrays();
+            auto const& frhs = fine_rhs.const_arrays();
+            auto const& fsol = fine_sol.const_arrays();
+            auto const& fmsk = fdmsk.const_arrays();
+            auto const& sigma = m_sigma[crse_amrlev+1][0];
+            bool const aniso_sigma = m_use_mapped
+                && (this->m_coarsening_strategy != CoarseningStrategy::RAP)
+                AMREX_D_TERM(&& sigma[0], && sigma[1], && sigma[2]);
+            if (aniso_sigma) {
+                AMREX_D_TERM(auto const& fsig = sigma[0]->const_arrays();,
+                             auto const& fsigy = sigma[1]->const_arrays();,
+                             auto const& fsigz = sigma[2]->const_arrays();)
+                if (amrrr == 2) {
+                    for_all_boxes(fine_contrib, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                    {
+                        int const g = fgrid[n];
+                        Box const& ndbx = nodal_box(fmsk[g]);
+                        mlndlap_Ax_fine_contrib_ha<2>(i,j,k,ndbx,amrex::enclosedCells(ndbx),fcon[n],fres[g],frhs[g],fsol[g],
 #if (AMREX_SPACEDIM == 2)
-                if (aniso_csigma) {
-                    AMREX_HOST_DEVICE_FOR_3D(bx, i, j, k,
-                    {
-                        mlndlap_res_cf_contrib_ha(i,j,k,resarr,csolarr,crhsarr,
-                                                  csigarr,csigyarr,
-                                                  cdmskarr,ndmskarr,ccmskarr,fcocarr,
-                                                  cdxinv,c_cc_domain_p,c_nd_domain,
-                                                  is_rz,
-                                                  lobc,hibc, neumann_doubling);
-                    });
-                } else {
-                    AMREX_HOST_DEVICE_FOR_3D(bx, i, j, k,
-                    {
-                        mlndlap_res_cf_contrib(i,j,k,resarr,csolarr,crhsarr,csigarr,
-                                               cdmskarr,ndmskarr,ccmskarr,fcocarr,
-                                               cdxinv,c_cc_domain_p,c_nd_domain,
-                                               is_rz,
-                                               lobc,hibc, neumann_doubling);
-                    });
-                }
-#elif (AMREX_SPACEDIM == 3)
-                if (aniso_csigma) {
-                    AMREX_HOST_DEVICE_FOR_3D(bx, i, j, k,
-                    {
-                        mlndlap_res_cf_contrib_ha(i,j,k,resarr,csolarr,crhsarr,
-                                                  csigarr,csigyarr,csigzarr,
-                                                  cdmskarr,ndmskarr,ccmskarr,fcocarr,
-                                                  cdxinv,c_cc_domain_p,c_nd_domain,
-                                                  lobc,hibc, neumann_doubling);
-                    });
-                } else {
-                    AMREX_HOST_DEVICE_FOR_3D(bx, i, j, k,
-                    {
-                        mlndlap_res_cf_contrib(i,j,k,resarr,csolarr,crhsarr,csigarr,
-                                               cdmskarr,ndmskarr,ccmskarr,fcocarr,
-                                               cdxinv,c_cc_domain_p,c_nd_domain,
-                                               lobc,hibc, neumann_doubling);
-                    });
-                }
+                                                      fsig[g],fsigy[g],fmsk[g],is_rz,fdxinv);
+#else
+                                                      fsig[g],fsigy[g],fsigz[g],fmsk[g],fdxinv);
 #endif
+                    });
+                } else {
+                    for_all_boxes(fine_contrib, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                    {
+                        int const g = fgrid[n];
+                        Box const& ndbx = nodal_box(fmsk[g]);
+                        mlndlap_Ax_fine_contrib_ha<4>(i,j,k,ndbx,amrex::enclosedCells(ndbx),fcon[n],fres[g],frhs[g],fsol[g],
+#if (AMREX_SPACEDIM == 2)
+                                                      fsig[g],fsigy[g],fmsk[g],is_rz,fdxinv);
+#else
+                                                      fsig[g],fsigy[g],fsigz[g],fmsk[g],fdxinv);
+#endif
+                    });
+                }
+            } else if (sigma[0]) {
+                auto const& fsig = sigma[0]->const_arrays();
+                if (amrrr == 2) {
+                    for_all_boxes(fine_contrib, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                    {
+                        int const g = fgrid[n];
+                        Box const& ndbx = nodal_box(fmsk[g]);
+                        mlndlap_Ax_fine_contrib<2>(i,j,k,ndbx,amrex::enclosedCells(ndbx),fcon[n],fres[g],frhs[g],fsol[g],
+#if (AMREX_SPACEDIM == 2)
+                                                   fsig[g],fmsk[g],is_rz,fdxinv);
+#else
+                                                   fsig[g],fmsk[g],fdxinv);
+#endif
+                    });
+                } else {
+                    for_all_boxes(fine_contrib, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                    {
+                        int const g = fgrid[n];
+                        Box const& ndbx = nodal_box(fmsk[g]);
+                        mlndlap_Ax_fine_contrib<4>(i,j,k,ndbx,amrex::enclosedCells(ndbx),fcon[n],fres[g],frhs[g],fsol[g],
+#if (AMREX_SPACEDIM == 2)
+                                                   fsig[g],fmsk[g],is_rz,fdxinv);
+#else
+                                                   fsig[g],fmsk[g],fdxinv);
+#endif
+                    });
+                }
             } else {
-                RT const_sigma = m_const_sigma;
+                if (amrrr == 2) {
+                    for_all_boxes(fine_contrib, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                    {
+                        int const g = fgrid[n];
+                        Box const& ndbx = nodal_box(fmsk[g]);
+                        mlndlap_Ax_fine_contrib_cs<2>(i,j,k,ndbx,amrex::enclosedCells(ndbx),fcon[n],fres[g],frhs[g],fsol[g],
 #if (AMREX_SPACEDIM == 2)
-                AMREX_HOST_DEVICE_FOR_3D(bx, i, j, k,
-                {
-                    mlndlap_res_cf_contrib_cs(i,j,k,resarr,csolarr,crhsarr,const_sigma,
-                                              cdmskarr,ndmskarr,ccmskarr,fcocarr,
-                                              cdxinv,c_cc_domain_p,c_nd_domain,
-                                              is_rz,
-                                              lobc,hibc, neumann_doubling);
-                });
-#elif (AMREX_SPACEDIM == 3)
-                AMREX_HOST_DEVICE_FOR_3D(bx, i, j, k,
-                {
-                    mlndlap_res_cf_contrib_cs(i,j,k,resarr,csolarr,crhsarr,const_sigma,
-                                              cdmskarr,ndmskarr,ccmskarr,fcocarr,
-                                              cdxinv,c_cc_domain_p,c_nd_domain,
-                                              lobc,hibc, neumann_doubling);
-                });
+                                                      const_sigma,fmsk[g],is_rz,fdxinv);
+#else
+                                                      const_sigma,fmsk[g],fdxinv);
 #endif
+                    });
+                } else {
+                    for_all_boxes(fine_contrib, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                    {
+                        int const g = fgrid[n];
+                        Box const& ndbx = nodal_box(fmsk[g]);
+                        mlndlap_Ax_fine_contrib_cs<4>(i,j,k,ndbx,amrex::enclosedCells(ndbx),fcon[n],fres[g],frhs[g],fsol[g],
+#if (AMREX_SPACEDIM == 2)
+                                                      const_sigma,fmsk[g],is_rz,fdxinv);
+#else
+                                                      const_sigma,fmsk[g],fdxinv);
+#endif
+                    });
+                }
+            }
+        }
+
+        MF& fine_contrib_on_crse = *cf.crse;
+        fine_contrib_on_crse.setVal(RT(0.0));
+        fine_contrib_on_crse.ParallelAdd(fine_contrib, cgeom.periodicity());
+
+        {
+            int const* cgrid = Gpu::inLaunchRegion() ? cf.cgrid_dv.data() : cf.cgrid.data();
+            auto const& fcoc = fine_contrib_on_crse.const_arrays();
+            auto const& cres = res.arrays();
+            auto const& csol = crse_sol.const_arrays();
+            auto const& crhs = crse_rhs.const_arrays();
+            auto const& cdmsk = this->m_dirichlet_mask[crse_amrlev][0]->const_arrays();
+            auto const& ndmsk = this->m_nd_fine_mask[crse_amrlev]->const_arrays();
+            auto const& ccmsk = this->m_cc_fine_mask[crse_amrlev]->const_arrays();
+            auto const& sigma = m_sigma[crse_amrlev][0];
+            bool const aniso_sigma = m_use_mapped
+                && (this->m_coarsening_strategy != CoarseningStrategy::RAP)
+                AMREX_D_TERM(&& sigma[0], && sigma[1], && sigma[2]);
+            if (aniso_sigma) {
+                AMREX_D_TERM(auto const& csig = sigma[0]->const_arrays();,
+                             auto const& csigy = sigma[1]->const_arrays();,
+                             auto const& csigz = sigma[2]->const_arrays();)
+                for_all_boxes(fine_contrib_on_crse, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                {
+                    int const g = cgrid[n];
+                    mlndlap_res_cf_contrib_ha(i,j,k,cres[g],csol[g],crhs[g],
+                                              AMREX_D_DECL(csig[g],csigy[g],csigz[g]),
+                                              cdmsk[g],ndmsk[g],ccmsk[g],fcoc[n],
+                                              cdxinv,c_cc_domain_p,c_nd_domain,
+#if (AMREX_SPACEDIM == 2)
+                                              is_rz,
+#endif
+                                              lobc,hibc,neumann_doubling);
+                });
+            } else if (sigma[0]) {
+                auto const& csig = sigma[0]->const_arrays();
+                for_all_boxes(fine_contrib_on_crse, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                {
+                    int const g = cgrid[n];
+                    mlndlap_res_cf_contrib(i,j,k,cres[g],csol[g],crhs[g],csig[g],
+                                           cdmsk[g],ndmsk[g],ccmsk[g],fcoc[n],
+                                           cdxinv,c_cc_domain_p,c_nd_domain,
+#if (AMREX_SPACEDIM == 2)
+                                           is_rz,
+#endif
+                                           lobc,hibc,neumann_doubling);
+                });
+            } else {
+                for_all_boxes(fine_contrib_on_crse, [=] AMREX_GPU_HOST_DEVICE (int n, int i, int j, int k) noexcept
+                {
+                    int const g = cgrid[n];
+                    mlndlap_res_cf_contrib_cs(i,j,k,cres[g],csol[g],crhs[g],const_sigma,
+                                              cdmsk[g],ndmsk[g],ccmsk[g],fcoc[n],
+                                              cdxinv,c_cc_domain_p,c_nd_domain,
+#if (AMREX_SPACEDIM == 2)
+                                              is_rz,
+#endif
+                                              lobc,hibc,neumann_doubling);
+                });
             }
         }
     }
@@ -1120,6 +1218,7 @@ template void MLNodeLaplacianT<MultiFab>::compSyncResidualCoarse (MultiFab&, con
                                                                   const IntVect&);
 template void MLNodeLaplacianT<MultiFab>::compSyncResidualFine (MultiFab&, const MultiFab&, const MultiFab&,
                                                                 const MultiFab*);
+template void MLNodeLaplacianT<MultiFab>::buildCFNodes ();
 template void MLNodeLaplacianT<MultiFab>::reflux (int, MultiFab&, const MultiFab&, const MultiFab&,
                                                   MultiFab&, MultiFab&, const MultiFab&) const;
 #ifdef AMREX_MLMG_HAS_FLOAT
@@ -1128,6 +1227,7 @@ template void MLNodeLaplacianT<fMultiFab>::compSyncResidualCoarse (fMultiFab&, c
                                                                    const IntVect&);
 template void MLNodeLaplacianT<fMultiFab>::compSyncResidualFine (fMultiFab&, const fMultiFab&, const fMultiFab&,
                                                                  const fMultiFab*);
+template void MLNodeLaplacianT<fMultiFab>::buildCFNodes ();
 template void MLNodeLaplacianT<fMultiFab>::reflux (int, fMultiFab&, const fMultiFab&, const fMultiFab&,
                                                    fMultiFab&, fMultiFab&, const fMultiFab&) const;
 #endif
