@@ -389,15 +389,13 @@ MLTensorOpT<MF>::apply_doit (int amrlev, int mglev, MF& out, MF& in, const MF* b
                 AMREX_LAUNCH_HOST_DEVICE_LAMBDA ( bx, tbx,
                 {
                     mltensor_cross_terms_os(tbx, axfab, AMREX_D_DECL(fxfab,fyfab,fzfab),
-                                            osm, dxinv, bscalar);
-                    if (bfab) { mllinop_resid(tbx, axfab, bfab, AMREX_SPACEDIM); }
+                                            osm, dxinv, bscalar, bfab);
                 });
             } else {
                 AMREX_LAUNCH_HOST_DEVICE_LAMBDA ( bx, tbx,
                 {
                     mltensor_cross_terms(tbx, axfab, AMREX_D_DECL(fxfab,fyfab,fzfab),
-                                         dxinv, bscalar);
-                    if (bfab) { mllinop_resid(tbx, axfab, bfab, AMREX_SPACEDIM); }
+                                         dxinv, bscalar, bfab);
                 });
             }
         }

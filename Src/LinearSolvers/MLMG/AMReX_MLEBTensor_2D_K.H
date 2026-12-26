@@ -206,6 +206,7 @@ void mlebtensor_cross_terms_fy (Box const& box, Array4<Real> const& fy,
     }
 }
 
+//! Add the cross terms to Ax. With \p rhs, Ax = rhs - Ax afterwards.
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mlebtensor_cross_terms (Box const& box, Array4<Real> const& Ax,
                              Array4<Real const> const& fx,
@@ -224,7 +225,8 @@ void mlebtensor_cross_terms (Box const& box, Array4<Real> const& Ax,
                              Array4<Real const> const& bc,
                              bool is_dirichlet, bool is_inhomog,
                              GpuArray<Real,AMREX_SPACEDIM> const& dxinv,
-                             Real bscalar) noexcept
+                             Real bscalar,
+                             Array4<Real const> const& rhs = Array4<Real const>{}) noexcept
 {
     const Real dxi = dxinv[0];
     const Real dyi = dxinv[1];
@@ -353,6 +355,11 @@ void mlebtensor_cross_terms (Box const& box, Array4<Real> const& Ax,
                 Ax(i,j,0,1) += volinv * (dxi*(apx(i+1,j,0)*fxp_1-apx(i,j,0)*fxm_1)
                                         +dyi*(apy(i,j+1,0)*fyp_1-apy(i,j,0)*fym_1)
                                         +                                   feb_1);
+            }
+
+            if (rhs) {
+                Ax(i,j,0,0) = rhs(i,j,0,0) - Ax(i,j,0,0);
+                Ax(i,j,0,1) = rhs(i,j,0,1) - Ax(i,j,0,1);
             }
         }
     }

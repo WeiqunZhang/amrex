@@ -25,6 +25,7 @@
 #include <AMReX_MLTensorOp.H>
 #include <AMReX_MultiFabUtil.H>
 #include <AMReX_ParmParse.H>
+#include <limits>
 #include <numbers>
 
 using namespace amrex;
@@ -163,6 +164,25 @@ Result run (Array<Real,AMREX_SPACEDIM> const& fac, bool with_factors,
     mlmg.setVerbose(0);
     mlmg.apply({&r.lap}, {&vel});
     mlmg.getFluxes({GetArrOfPtrs(r.flux)}, {&vel}, MLMG::Location::FaceCenter);
+
+    // The one-pass residual must match b - apply. r.lap serves as b.
+    {
+        const auto bc_mode = LinOpEnumType::BCMode::Homogeneous;
+        const auto s_mode = LinOpEnumType::StateMode::Correction;
+        MultiFab res(grids, dmap, AMREX_SPACEDIM, 0);
+        MultiFab ax (grids, dmap, AMREX_SPACEDIM, 0);
+        op->applyResidual(0, 0, res, vel, r.lap, bc_mode, s_mode);
+        op->apply(0, 0, ax, vel, bc_mode, s_mode);
+        const Real amax = ax.norminf(0, AMREX_SPACEDIM, IntVect(0));
+        MultiFab::Xpay(ax, Real(-1.0), r.lap, 0, 0, AMREX_SPACEDIM, 0);
+        MultiFab::Subtract(ax, res, 0, 0, AMREX_SPACEDIM, 0);
+        const Real dmax = ax.norminf(0, AMREX_SPACEDIM, IntVect(0));
+        if (!(amax > 0 && dmax <= Real(100.)*std::numeric_limits<Real>::epsilon()*amax)) {
+            amrex::Print() << "max |applyResidual - (b - apply)| = " << dmax
+                           << ", max |apply| = " << amax << '\n';
+            amrex::Abort("applyResidual does not match b - apply");
+        }
+    }
 
     // Undo the mapping scaling so that the results are directly comparable
     // with the reference: L -> L/J, F_d -> F_d fac_d/J.

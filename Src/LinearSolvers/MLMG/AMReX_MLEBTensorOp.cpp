@@ -244,9 +244,35 @@ MLEBTensorOp::apply (int amrlev, int mglev, MultiFab& out, MultiFab& in, BCMode 
                      StateMode s_mode, const MLMGBndry* bndry) const
 {
     BL_PROFILE("MLEBTensorOp::apply()");
+    apply_doit(amrlev, mglev, out, in, nullptr, bc_mode, s_mode, bndry);
+}
+
+void
+MLEBTensorOp::applyResidual (int amrlev, int mglev, MultiFab& resid, MultiFab& in,
+                             const MultiFab& b, BCMode bc_mode, StateMode s_mode,
+                             const MLMGBndry* bndry) const
+{
+    // MG levels without cross terms use the default, which the parent
+    // forwards to.
+    if (mglev >= m_kappa[amrlev].size()) {
+        MLEBABecLap::applyResidual(amrlev, mglev, resid, in, b, bc_mode, s_mode, bndry);
+        return;
+    }
+
+    BL_PROFILE("MLEBTensorOp::applyResidual()");
+    apply_doit(amrlev, mglev, resid, in, &b, bc_mode, s_mode, bndry);
+}
+
+void
+MLEBTensorOp::apply_doit (int amrlev, int mglev, MultiFab& out, MultiFab& in, const MultiFab* b,
+                          BCMode bc_mode, StateMode s_mode, const MLMGBndry* bndry) const
+{
     MLEBABecLap::apply(amrlev, mglev, out, in, bc_mode, s_mode, bndry);
 
-    if (mglev >= m_kappa[amrlev].size()) { return; }
+    if (mglev >= m_kappa[amrlev].size()) {
+        AMREX_ASSERT(b == nullptr);
+        return;
+    }
 
     const auto *factory = dynamic_cast<EBFArrayBoxFactory const*>(m_factory[amrlev][mglev].get());
     const FabArray<EBCellFlagFab>* flags = (factory) ? &(factory->getMultiEBCellFlagFab()) : nullptr;
@@ -277,10 +303,21 @@ MLEBTensorOp::apply (int amrlev, int mglev, MultiFab& out, MultiFab& in, BCMode 
     {
         const Box& bx = mfi.tilebox();
 
-        auto fabtyp = (flags) ? (*flags)[mfi].getType(bx) : FabType::regular;
-        if (fabtyp == FabType::covered) { continue; }
-
         Array4<Real> const axfab = out.array(mfi);
+        // Null without b.
+        Array4<Real const> const bfab = b ? b->const_array(mfi) : Array4<Real const>{};
+
+        auto fabtyp = (flags) ? (*flags)[mfi].getType(bx) : FabType::regular;
+        if (fabtyp == FabType::covered) {
+            if (bfab) {
+                AMREX_LAUNCH_HOST_DEVICE_LAMBDA ( bx, tbx,
+                {
+                    mllinop_resid(tbx, axfab, bfab, AMREX_SPACEDIM);
+                });
+            }
+            continue;
+        }
+
         AMREX_D_TERM(Array4<Real const> const fxfab = fluxmf[0].const_array(mfi);,
                      Array4<Real const> const fyfab = fluxmf[1].const_array(mfi);,
                      Array4<Real const> const fzfab = fluxmf[2].const_array(mfi););
@@ -289,7 +326,8 @@ MLEBTensorOp::apply (int amrlev, int mglev, MultiFab& out, MultiFab& in, BCMode 
         {
             AMREX_LAUNCH_HOST_DEVICE_LAMBDA ( bx, tbx,
             {
-                mltensor_cross_terms(tbx, axfab, AMREX_D_DECL(fxfab,fyfab,fzfab), dxinv, bscalar);
+                mltensor_cross_terms(tbx, axfab, AMREX_D_DECL(fxfab,fyfab,fzfab), dxinv, bscalar,
+                                     bfab);
             });
         }
         else
@@ -322,7 +360,7 @@ MLEBTensorOp::apply (int amrlev, int mglev, MultiFab& out, MultiFab& in, BCMode 
                                        AMREX_D_DECL(apx,apy,apz),
                                        AMREX_D_DECL(fcx,fcy,fcz),
                                        bc, is_eb_dirichlet, is_eb_inhomog,
-                                       dxinv, bscalar);
+                                       dxinv, bscalar, bfab);
             });
         }
     }
