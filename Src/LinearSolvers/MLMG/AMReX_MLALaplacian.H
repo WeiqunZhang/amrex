@@ -538,14 +538,13 @@ MLALaplacianT<MF>::Fapply_doit (int amrlev, int mglev, MF& out, const MF& in, co
         if (this->m_has_metric_term) {
             AMREX_GPU_LAUNCH_HOST_DEVICE_LAMBDA_RANGE ( bx, tbx,
             {
-                mlalap_adotx_m(tbx, yfab, xfab, afab, dxinv, ascalar, bscalar, dx, probxlo, ncomp);
-                if (bfab) { mllinop_resid(tbx, yfab, bfab, ncomp); }
+                mlalap_adotx_m(tbx, yfab, xfab, afab, dxinv, ascalar, bscalar, dx, probxlo, ncomp,
+                               bfab);
             });
         } else {
             AMREX_GPU_LAUNCH_HOST_DEVICE_LAMBDA_RANGE ( bx, tbx,
             {
-                mlalap_adotx(tbx, yfab, xfab, afab, dxinv, ascalar, bscalar, ncomp);
-                if (bfab) { mllinop_resid(tbx, yfab, bfab, ncomp); }
+                mlalap_adotx(tbx, yfab, xfab, afab, dxinv, ascalar, bscalar, ncomp, bfab);
             });
         }
 #else
@@ -557,14 +556,13 @@ MLALaplacianT<MF>::Fapply_doit (int amrlev, int mglev, MF& out, const MF& in, co
             const auto& bfab2d = b ? this->compactify(bfab) : Array4<RT const>{};
             AMREX_GPU_LAUNCH_HOST_DEVICE_LAMBDA_RANGE ( bx2d, tbx2d,
             {
-                TwoD::mlalap_adotx(tbx2d, yfab2d, xfab2d, afab2d, dhinv, ascalar, bscalar, ncomp);
-                if (bfab2d) { mllinop_resid(tbx2d, yfab2d, bfab2d, ncomp); }
+                TwoD::mlalap_adotx(tbx2d, yfab2d, xfab2d, afab2d, dhinv, ascalar, bscalar, ncomp,
+                                   bfab2d);
             });
         } else {
             AMREX_GPU_LAUNCH_HOST_DEVICE_LAMBDA_RANGE ( bx, tbx,
             {
-                mlalap_adotx(tbx, yfab, xfab, afab, dxinv, ascalar, bscalar, ncomp);
-                if (bfab) { mllinop_resid(tbx, yfab, bfab, ncomp); }
+                mlalap_adotx(tbx, yfab, xfab, afab, dxinv, ascalar, bscalar, ncomp, bfab);
             });
         }
 #endif
