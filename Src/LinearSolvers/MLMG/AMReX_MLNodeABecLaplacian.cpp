@@ -1,6 +1,7 @@
 #include <AMReX_MLNodeABecLaplacian.H>
 #include <AMReX_MLNodeLap_K.H>
 #include <AMReX_MLNodeABecLap_K.H>
+#include <AMReX_MLNodeLinOp_K.H>
 
 namespace amrex {
 
@@ -87,8 +88,22 @@ MLNodeABecLaplacian::setBCoeffs (int amrlev, const MultiFab& a_bcoef)
 void
 MLNodeABecLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFab& in) const
 {
-    BL_PROFILE("MLNodeLaplacian::Fapply()");
+    BL_PROFILE("MLNodeABecLaplacian::Fapply()");
+    apply_doit(amrlev, mglev, out, in, nullptr, false);
+}
 
+void
+MLNodeABecLaplacian::Fresidual (int amrlev, int mglev, MultiFab& resid, const MultiFab& in,
+                                const MultiFab& b, bool zero_dirichlet) const
+{
+    BL_PROFILE("MLNodeABecLaplacian::Fresidual()");
+    apply_doit(amrlev, mglev, resid, in, &b, zero_dirichlet);
+}
+
+void
+MLNodeABecLaplacian::apply_doit (int amrlev, int mglev, MultiFab& out, const MultiFab& in,
+                                 const MultiFab* rhs, bool zero_dirichlet) const
+{
     AMREX_ALWAYS_ASSERT(getNComp() == 1);
 
     auto const alpha = m_a_scalar;
@@ -101,6 +116,8 @@ MLNodeABecLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFa
 
     auto const& xarr_ma = in.const_arrays();
     auto const& yarr_ma = out.arrays();
+    nodelap_detail::NodeResidAll<Real> resid{.b = {}, .zero_dirichlet = zero_dirichlet};
+    if (rhs) { resid.b = rhs->const_arrays(); }
 
     ParallelFor(out, [=] AMREX_GPU_DEVICE(int box_no, int i, int j, int k) noexcept
     {
@@ -109,8 +126,9 @@ MLNodeABecLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFa
                                     false,
 #endif
                                     dxinvarr);
-        yarr_ma[box_no](i,j,k) = (dmskarr_ma[box_no](i,j,k)) ? Real(0.0)
+        Real const ax = (dmskarr_ma[box_no](i,j,k)) ? Real(0.0)
             : alpha*acoef_ma[box_no](i,j,k)*xarr_ma[box_no](i,j,k) - beta*lap;
+        yarr_ma[box_no](i,j,k) = resid(box_no,i,j,k,ax,dmskarr_ma[box_no]);
     });
     Gpu::streamSyncUnlessNoSync();
 }

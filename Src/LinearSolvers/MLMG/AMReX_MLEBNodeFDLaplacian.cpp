@@ -114,7 +114,8 @@ void fapply_box (Box const& box, Array4<Real> const& y, Array4<Real const> const
                  [[maybe_unused]] P const& phieb,
                  GpuArray<Real,AMREX_SPACEDIM> const& b,
                  [[maybe_unused]] bool rz, [[maybe_unused]] Real dx0, [[maybe_unused]] Real dx1,
-                 [[maybe_unused]] Real xlo, [[maybe_unused]] Real alpha)
+                 [[maybe_unused]] Real xlo, [[maybe_unused]] Real alpha,
+                 nodelap_detail::NodeResid<Real> const& resid)
 {
 #if defined(AMREX_USE_EB) && (AMREX_SPACEDIM > 1)
     if (has_eb) {
@@ -124,6 +125,7 @@ void fapply_box (Box const& box, Array4<Real> const& y, Array4<Real const> const
             {
                 mlebndfdlap_adotx_rz_eb(i,j,k,y,x,levset,dmsk,ebp[0],ebp[1],sig,phieb,
                                         dx0,dx1,xlo,alpha);
+                y(i,j,k) = resid(i,j,k,y(i,j,k),dmsk);
             });
         } else
 #endif
@@ -132,6 +134,7 @@ void fapply_box (Box const& box, Array4<Real> const& y, Array4<Real const> const
             {
                 mlebndfdlap_adotx_eb(i,j,k,y,x,levset,dmsk,AMREX_D_DECL(ebp[0],ebp[1],ebp[2]),
                                      sig,phieb,AMREX_D_DECL(b[0],b[1],b[2]));
+                y(i,j,k) = resid(i,j,k,y(i,j,k),dmsk);
             });
         }
     } else
@@ -142,6 +145,7 @@ void fapply_box (Box const& box, Array4<Real> const& y, Array4<Real const> const
             AMREX_HOST_DEVICE_FOR_3D(box, i, j, k,
             {
                 mlebndfdlap_adotx_rz(i,j,k,y,x,dmsk,sig,dx0,dx1,xlo,alpha);
+                y(i,j,k) = resid(i,j,k,y(i,j,k),dmsk);
             });
         } else
 #endif
@@ -149,6 +153,7 @@ void fapply_box (Box const& box, Array4<Real> const& y, Array4<Real const> const
             AMREX_HOST_DEVICE_FOR_3D(box, i, j, k,
             {
                 mlebndfdlap_adotx(i,j,k,y,x,dmsk,sig,AMREX_D_DECL(b[0],b[1],b[2]));
+                y(i,j,k) = resid(i,j,k,y(i,j,k),dmsk);
             });
         }
     }
@@ -234,7 +239,8 @@ void fapply_fused (MultiFab& out, MultiFab const& in, iMultiFab const& dmask, SA
                    GpuArray<Real,AMREX_SPACEDIM> const& b,
                    [[maybe_unused]] bool rz, [[maybe_unused]] Real dx0,
                    [[maybe_unused]] Real dx1, [[maybe_unused]] Real xlo,
-                   [[maybe_unused]] Real alpha)
+                   [[maybe_unused]] Real alpha,
+                   nodelap_detail::NodeResidAll<Real> const& resid)
 {
     auto const& yma = out.arrays();
     auto const& xma = in.const_arrays();
@@ -253,6 +259,7 @@ void fapply_fused (MultiFab& out, MultiFab const& in, iMultiFab const& dmask, SA
                     mlebndfdlap_adotx_rz(i,j,k,yma[bno],xma[bno],dmskma[bno],siga(bno),
                                          dx0,dx1,xlo,alpha);
                 }
+                yma[bno](i,j,k) = resid(bno,i,j,k,yma[bno](i,j,k),dmskma[bno]);
             });
             return;
         }
@@ -261,6 +268,7 @@ void fapply_fused (MultiFab& out, MultiFab const& in, iMultiFab const& dmask, SA
         {
             mlebndfdlap_adotx_rz(i,j,k,yma[bno],xma[bno],dmskma[bno],siga(bno),
                                  dx0,dx1,xlo,alpha);
+            yma[bno](i,j,k) = resid(bno,i,j,k,yma[bno](i,j,k),dmskma[bno]);
         });
         return;
     }
@@ -277,6 +285,7 @@ void fapply_fused (MultiFab& out, MultiFab const& in, iMultiFab const& dmask, SA
                 mlebndfdlap_adotx(i,j,k,yma[bno],xma[bno],dmskma[bno],siga(bno),
                                   AMREX_D_DECL(b[0],b[1],b[2]));
             }
+            yma[bno](i,j,k) = resid(bno,i,j,k,yma[bno](i,j,k),dmskma[bno]);
         });
         return;
     }
@@ -285,6 +294,7 @@ void fapply_fused (MultiFab& out, MultiFab const& in, iMultiFab const& dmask, SA
     {
         mlebndfdlap_adotx(i,j,k,yma[bno],xma[bno],dmskma[bno],siga(bno),
                           AMREX_D_DECL(b[0],b[1],b[2]));
+        yma[bno](i,j,k) = resid(bno,i,j,k,yma[bno](i,j,k),dmskma[bno]);
     });
 }
 
@@ -1315,7 +1325,21 @@ void
 MLEBNodeFDLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFab& in) const
 {
     BL_PROFILE("MLEBNodeFDLaplacian::Fapply()");
+    apply_doit(amrlev, mglev, out, in, nullptr, false);
+}
 
+void
+MLEBNodeFDLaplacian::Fresidual (int amrlev, int mglev, MultiFab& resid, const MultiFab& in,
+                                const MultiFab& b, bool zero_dirichlet) const
+{
+    BL_PROFILE("MLEBNodeFDLaplacian::Fresidual()");
+    apply_doit(amrlev, mglev, resid, in, &b, zero_dirichlet);
+}
+
+void
+MLEBNodeFDLaplacian::apply_doit (int amrlev, int mglev, MultiFab& out, const MultiFab& in,
+                                 const MultiFab* rhs, bool zero_dirichlet) const
+{
     const auto dxinv = m_geom[amrlev][mglev].InvCellSizeArray();
     bool rz = false;
     Real sig0 = Real(1.0), dx0 = Real(0.0), dx1 = Real(0.0), xlo = Real(0.0), alpha = Real(0.0);
@@ -1342,6 +1366,8 @@ MLEBNodeFDLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFa
 
 #ifdef AMREX_USE_GPU
     if (Gpu::inLaunchRegion() && out.isFusingCandidate()) {
+        nodelap_detail::NodeResidAll<Real> resid{.b = {}, .zero_dirichlet = zero_dirichlet};
+        if (rhs) { resid.b = rhs->const_arrays(); }
         int const* has_eb = nullptr;
         MultiArray4<Real const> levset;
         GpuArray<MultiArray4<Real const>,AMREX_SPACEDIM> ebp;
@@ -1369,28 +1395,28 @@ MLEBNodeFDLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFa
             }
             if (phieba.a) {
                 fapply_fused(out, in, dmask, siga, has_eb, levset, ebp, phieba,
-                             b, rz, dx0, dx1, xlo, alpha);
+                             b, rz, dx0, dx1, xlo, alpha, resid);
             } else {
                 fapply_fused(out, in, dmask, siga, has_eb, levset, ebp, phiebc,
-                             b, rz, dx0, dx1, xlo, alpha);
+                             b, rz, dx0, dx1, xlo, alpha, resid);
             }
         } else if (rz) {
             EBNodeFDSigmaAll<EBNodeFDRZConstSigma> const siga{{sig0}};
             if (phieba.a) {
                 fapply_fused(out, in, dmask, siga, has_eb, levset, ebp, phieba,
-                             b, rz, dx0, dx1, xlo, alpha);
+                             b, rz, dx0, dx1, xlo, alpha, resid);
             } else {
                 fapply_fused(out, in, dmask, siga, has_eb, levset, ebp, phiebc,
-                             b, rz, dx0, dx1, xlo, alpha);
+                             b, rz, dx0, dx1, xlo, alpha, resid);
             }
         } else {
             EBNodeFDSigmaAll<EBNodeFDConstSigma> const siga{};
             if (phieba.a) {
                 fapply_fused(out, in, dmask, siga, has_eb, levset, ebp, phieba,
-                             b, rz, dx0, dx1, xlo, alpha);
+                             b, rz, dx0, dx1, xlo, alpha, resid);
             } else {
                 fapply_fused(out, in, dmask, siga, has_eb, levset, ebp, phiebc,
-                             b, rz, dx0, dx1, xlo, alpha);
+                             b, rz, dx0, dx1, xlo, alpha, resid);
             }
         }
         if (!Gpu::inNoSyncRegion()) {
@@ -1409,6 +1435,8 @@ MLEBNodeFDLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFa
         Array4<Real const> const& xarr = in.const_array(mfi);
         Array4<Real> const& yarr = out.array(mfi);
         Array4<int const> const& dmarr = dmask.const_array(mfi);
+        nodelap_detail::NodeResid<Real> const resid
+            {.b = rhs ? rhs->const_array(mfi) : Array4<Real const>{}, .zero_dirichlet = zero_dirichlet};
 
         bool has_eb = false;
         Array4<Real const> levset;
@@ -1434,28 +1462,28 @@ MLEBNodeFDLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const MultiFa
             }
             if (phiebarr) {
                 fapply_box(box, yarr, xarr, dmarr, sig, has_eb, levset, ebp, phiebarr,
-                           b, rz, dx0, dx1, xlo, alpha);
+                           b, rz, dx0, dx1, xlo, alpha, resid);
             } else {
                 fapply_box(box, yarr, xarr, dmarr, sig, has_eb, levset, ebp, phieb,
-                           b, rz, dx0, dx1, xlo, alpha);
+                           b, rz, dx0, dx1, xlo, alpha, resid);
             }
         } else if (rz) {
             EBNodeFDRZConstSigma const sig{sig0};
             if (phiebarr) {
                 fapply_box(box, yarr, xarr, dmarr, sig, has_eb, levset, ebp, phiebarr,
-                           b, rz, dx0, dx1, xlo, alpha);
+                           b, rz, dx0, dx1, xlo, alpha, resid);
             } else {
                 fapply_box(box, yarr, xarr, dmarr, sig, has_eb, levset, ebp, phieb,
-                           b, rz, dx0, dx1, xlo, alpha);
+                           b, rz, dx0, dx1, xlo, alpha, resid);
             }
         } else {
             EBNodeFDConstSigma const sig{};
             if (phiebarr) {
                 fapply_box(box, yarr, xarr, dmarr, sig, has_eb, levset, ebp, phiebarr,
-                           b, rz, dx0, dx1, xlo, alpha);
+                           b, rz, dx0, dx1, xlo, alpha, resid);
             } else {
                 fapply_box(box, yarr, xarr, dmarr, sig, has_eb, levset, ebp, phieb,
-                           b, rz, dx0, dx1, xlo, alpha);
+                           b, rz, dx0, dx1, xlo, alpha, resid);
             }
         }
     }

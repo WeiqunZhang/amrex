@@ -112,6 +112,9 @@ public:
     void prepareForSolve () final;
     //! Apply the tensor Laplacian to \p in at (\p amrlev,\p mglev).
     void Fapply (int amrlev, int mglev, MultiFab& out, const MultiFab& in) const final;
+    //! One-pass residual on (\p amrlev,\p mglev); see MLNodeLinOpT::Fresidual.
+    void Fresidual (int amrlev, int mglev, MultiFab& resid, const MultiFab& in, const MultiFab& b,
+                    bool zero_dirichlet) const final;
     /**
      * \brief Execute the nodal tensor smoother on (\p amrlev,\p mglev).
      *

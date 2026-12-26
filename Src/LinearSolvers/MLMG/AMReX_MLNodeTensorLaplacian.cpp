@@ -296,6 +296,37 @@ MLNodeTensorLaplacian::Fapply (int amrlev, int mglev, MultiFab& out, const Multi
 }
 
 void
+MLNodeTensorLaplacian::Fresidual (int amrlev, int mglev, MultiFab& resid, const MultiFab& in,
+                                  const MultiFab& b, bool zero_dirichlet) const
+{
+#ifdef AMREX_USE_GPU
+    if (Gpu::inLaunchRegion()) {
+        BL_PROFILE("MLNodeTensorLaplacian::Fresidual()");
+
+        auto const& s = scaledSigma(amrlev, mglev);
+
+        auto const& in_a = in.const_arrays();
+        auto const& resid_a = resid.arrays();
+        auto const& dmsk_a = m_dirichlet_mask[amrlev][mglev]->const_arrays();
+        nodelap_detail::NodeResidAll<Real> const fr{.b = b.const_arrays(),
+                                                    .zero_dirichlet = zero_dirichlet};
+
+        amrex::ParallelFor(resid,
+        [=] AMREX_GPU_DEVICE (int box_no, int i, int j, int k) noexcept
+        {
+            auto const& r = resid_a[box_no];
+            mlndtslap_adotx(i,j,k, r, in_a[box_no], dmsk_a[box_no], s);
+            r(i,j,k) = fr(box_no,i,j,k,r(i,j,k),dmsk_a[box_no]);
+        });
+        Gpu::streamSyncUnlessNoSync();
+        return;
+    }
+#endif
+    // One pass is slower on CPU.
+    MLNodeLinOp::Fresidual(amrlev, mglev, resid, in, b, zero_dirichlet);
+}
+
+void
 MLNodeTensorLaplacian::smooth (int amrlev, int mglev, MultiFab& sol, const MultiFab& rhs,
                                bool skip_fillboundary, int niter) const
 {

@@ -3,11 +3,42 @@
 #include <AMReX_Config.H>
 
 #include <AMReX_FArrayBox.H>
+#include <AMReX_FabArray.H>
 
 #include <type_traits>
 
 /// \cond DOXYGEN_IGNORE
 namespace amrex::nodelap_detail {
+
+    // Turns the operator's value ax at a node into the residual b - ax, or
+    // returns ax if there is no b.
+    template <typename T>
+    struct NodeResid {
+        Array4<T const> b;
+        bool zero_dirichlet = false; // 0 instead of b - ax at Dirichlet nodes
+
+        AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+        T operator() (int i, int j, int k, T ax, Array4<int const> const& dmsk) const noexcept
+        {
+            if (!b) { return ax; }
+            return (zero_dirichlet && dmsk(i,j,k)) ? T(0.0) : b(i,j,k) - ax;
+        }
+    };
+
+    // NodeResid for all boxes
+    template <typename T>
+    struct NodeResidAll {
+        MultiArray4<T const> b;
+        bool zero_dirichlet = false;
+
+        AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+        T operator() (int box_no, int i, int j, int k, T ax,
+                      Array4<int const> const& dmsk) const noexcept
+        {
+            if (!b) { return ax; }
+            return (zero_dirichlet && dmsk(i,j,k)) ? T(0.0) : b[box_no](i,j,k) - ax;
+        }
+    };
 
 
     struct GetNode {

@@ -136,10 +136,23 @@ MLNodeLinOpT<MF>::solutionResidual (int amrlev, MF& resid, MF& x, const MF& b,
                                     const MF* /*crse_bcdata*/)
 {
     const int mglev = 0;
-    const int ncomp = b.nComp();
-    apply(amrlev, mglev, resid, x, BCMode::Inhomogeneous, StateMode::Solution);
+    applyBC(amrlev, mglev, x, BCMode::Inhomogeneous, StateMode::Solution);
+    Fresidual(amrlev, mglev, resid, x, b, true);
+}
 
-    const iMultiFab& dmsk = *m_dirichlet_mask[amrlev][0];
+template <typename MF>
+void
+MLNodeLinOpT<MF>::Fresidual (int amrlev, int mglev, MF& resid, const MF& in, const MF& b,
+                             bool zero_dirichlet) const
+{
+    const int ncomp = b.nComp();
+    Fapply(amrlev, mglev, resid, in);
+    if (!zero_dirichlet) {
+        MF::Xpay(resid, RT(-1.0), b, 0, 0, ncomp, IntVect(0));
+        return;
+    }
+
+    const iMultiFab& dmsk = *m_dirichlet_mask[amrlev][mglev];
 #ifdef AMREX_USE_GPU
     if (Gpu::inLaunchRegion() && resid.isFusingCandidate()) {
         auto const& resma = resid.arrays();
@@ -185,9 +198,8 @@ void
 MLNodeLinOpT<MF>::correctionResidual (int amrlev, int mglev, MF& resid, MF& x, const MF& b,
                                       BCMode /*bc_mode*/, const MF* /*crse_bcdata*/)
 {
-    apply(amrlev, mglev, resid, x, BCMode::Homogeneous, StateMode::Correction);
-    int ncomp = b.nComp();
-    MF::Xpay(resid, RT(-1.0), b, 0, 0, ncomp, IntVect(0));
+    applyBC(amrlev, mglev, x, BCMode::Homogeneous, StateMode::Correction);
+    Fresidual(amrlev, mglev, resid, x, b, false);
 }
 
 template <typename MF>

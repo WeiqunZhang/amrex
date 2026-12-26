@@ -290,11 +290,22 @@ public:
 #endif
 
     /**
-     * \brief Residual computation helper on (\p amrlev,\p mglev).
+     * \brief Apply the operator on (\p amrlev,\p mglev), or compute the residual.
      *
      * \param amrlev AMR level index.
      * \param mglev  Multigrid level index.
-     * \param resid  Destination residual.
+     * \param out    Destination.
+     * \param in     Source; its ghost cells are filled here.
+     * \param rhs    If not null, \p out is the residual ``rhs - L(in)``.
+     */
+    void apply_doit (int amrlev, int mglev, MF& out, MF& in, MF const* rhs) const;
+
+    /**
+     * \brief Second pass of the residual on CPU.
+     *
+     * \param amrlev AMR level index.
+     * \param mglev  Multigrid level index.
+     * \param resid  ``L(x)`` on input and the residual on output.
      * \param b      Right-hand side.
      */
     void compresid (int amrlev, int mglev, MF& resid, MF const& b) const;

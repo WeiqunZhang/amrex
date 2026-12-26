@@ -169,6 +169,24 @@ public:
      * \param in     Source MultiFab.
      */
     virtual void Fapply (int amrlev, int mglev, MF& out, const MF& in) const = 0;
+
+    /**
+     * \brief Low-level residual, ``resid = b - L(in)``.
+     *
+     * The default calls Fapply() and then subtracts. Override it to do both in
+     * one pass.
+     *
+     * \param amrlev AMR level index.
+     * \param mglev  Multigrid level index.
+     * \param resid  Destination MultiFab.
+     * \param in     Source MultiFab with ghost nodes filled.
+     * \param b      Right-hand side.
+     * \param zero_dirichlet Set \p resid to zero at Dirichlet nodes. Otherwise
+     *        it is b there, because ``L(in)`` is zero.
+     */
+    virtual void Fresidual (int amrlev, int mglev, MF& resid, const MF& in, const MF& b,
+                            bool zero_dirichlet) const;
+
     /**
      * \brief Low-level smoother invoked by the base class.
      *
