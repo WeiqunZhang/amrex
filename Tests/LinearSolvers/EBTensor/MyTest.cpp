@@ -15,6 +15,7 @@
 #include <AMReX_EBMultiFabUtil.H>
 #include <AMReX_VisMF.H>
 
+#include <limits>
 #include <type_traits>
 
 using namespace amrex;
@@ -137,6 +138,25 @@ MyTest::solve ()
         }
     } else {
         mlmg.solve({&solution}, {&rhs}, tol_rel, tol_abs);
+    }
+
+    // The one-pass residual must match rhs - apply.
+    {
+        const auto bc_mode = LinOpEnumType::BCMode::Homogeneous;
+        const auto s_mode = LinOpEnumType::StateMode::Correction;
+        MultiFab res(grids, dmap, AMREX_SPACEDIM, 0, MFInfo(), *factory);
+        MultiFab ax (grids, dmap, AMREX_SPACEDIM, 0, MFInfo(), *factory);
+        ebtensorop.applyResidual(0, 0, res, solution, rhs, bc_mode, s_mode);
+        ebtensorop.apply(0, 0, ax, solution, bc_mode, s_mode);
+        const Real amax = ax.norminf(0, AMREX_SPACEDIM, IntVect(0));
+        MultiFab::Xpay(ax, Real(-1.0), rhs, 0, 0, AMREX_SPACEDIM, 0);
+        MultiFab::Subtract(ax, res, 0, 0, AMREX_SPACEDIM, 0);
+        const Real dmax = ax.norminf(0, AMREX_SPACEDIM, IntVect(0));
+        amrex::Print() << "\n  max |applyResidual - (rhs - apply)| = " << dmax
+                       << ", max |apply| = " << amax << '\n';
+        if (!(amax > 0 && dmax <= Real(100.)*std::numeric_limits<Real>::epsilon()*amax)) {
+            amrex::Abort("MyTest::solve: applyResidual does not match rhs - apply");
+        }
     }
 
     MultiFab error(grids, dmap, 1, 0, MFInfo(), *factory);

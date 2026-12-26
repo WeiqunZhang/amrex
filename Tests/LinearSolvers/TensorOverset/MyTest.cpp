@@ -6,6 +6,7 @@
 #include <AMReX_MultiFabUtil.H>
 #include <AMReX_PlotFileUtil.H>
 
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -72,6 +73,29 @@ MyTest::solve ()
 
     // In region with overset mask = 0, phi has valid solution and rhs is zero.
     mlmg.solve({&solution}, {&rhs}, 1.e-11, 0.0);
+
+    // The one-pass residual must match b - apply. b is nonzero in the masked
+    // region too.
+    {
+        const auto bc_mode = LinOpEnumType::BCMode::Homogeneous;
+        const auto s_mode = LinOpEnumType::StateMode::Correction;
+        MultiFab res(grids, dmap, AMREX_SPACEDIM, 0);
+        MultiFab ax (grids, dmap, AMREX_SPACEDIM, 0);
+        MultiFab b  (grids, dmap, AMREX_SPACEDIM, 0);
+        MultiFab::Copy(b, rhs, 0, 0, AMREX_SPACEDIM, 0);
+        b.plus(Real(1.0), 0, AMREX_SPACEDIM, 0);
+        mltensor->applyResidual(0, 0, res, solution, b, bc_mode, s_mode);
+        mltensor->apply(0, 0, ax, solution, bc_mode, s_mode);
+        const Real amax = ax.norminf(0, AMREX_SPACEDIM, IntVect(0));
+        MultiFab::Xpay(ax, Real(-1.0), b, 0, 0, AMREX_SPACEDIM, 0);
+        MultiFab::Subtract(ax, res, 0, 0, AMREX_SPACEDIM, 0);
+        const Real dmax = ax.norminf(0, AMREX_SPACEDIM, IntVect(0));
+        amrex::Print() << "\n  max |applyResidual - (b - apply)| = " << dmax
+                       << ", max |apply| = " << amax << '\n';
+        if (!(amax > 0 && dmax <= Real(100.)*std::numeric_limits<Real>::epsilon()*amax)) {
+            amrex::Abort("MyTest::solve: applyResidual does not match b - apply");
+        }
+    }
 }
 
 void

@@ -2142,6 +2142,7 @@ void mltensor_cross_terms_fz (Box const& box, Array4<T> const& fz,
     }
 }
 
+//! Add the cross terms to Ax. With \p b, Ax = b - Ax afterwards.
 template <typename T>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mltensor_cross_terms (Box const& box, Array4<T> const& Ax,
@@ -2149,13 +2150,38 @@ void mltensor_cross_terms (Box const& box, Array4<T> const& Ax,
                            Array4<std::type_identity_t<T> const> const& fy,
                            Array4<std::type_identity_t<T> const> const& fz,
                            GpuArray<T,AMREX_SPACEDIM> const& dxinv,
-                           T bscalar) noexcept
+                           T bscalar,
+                           Array4<std::type_identity_t<T> const> const& b
+                               = Array4<std::type_identity_t<T> const>{}) noexcept
 {
     const T dxi = bscalar * dxinv[0];
     const T dyi = bscalar * dxinv[1];
     const T dzi = bscalar * dxinv[2];
     const auto lo = amrex::lbound(box);
     const auto hi = amrex::ubound(box);
+
+    if (b) {
+        for         (int k = lo.z; k <= hi.z; ++k) {
+            for     (int j = lo.y; j <= hi.y; ++j) {
+                AMREX_PRAGMA_SIMD
+                for (int i = lo.x; i <= hi.x; ++i) {
+                    Ax(i,j,k,0) = b(i,j,k,0) - (Ax(i,j,k,0)
+                        +         (dxi*(fx(i+1,j  ,k  ,0) - fx(i,j,k,0))
+                        +          dyi*(fy(i  ,j+1,k  ,0) - fy(i,j,k,0))
+                        +          dzi*(fz(i  ,j  ,k+1,0) - fz(i,j,k,0))));
+                    Ax(i,j,k,1) = b(i,j,k,1) - (Ax(i,j,k,1)
+                        +         (dxi*(fx(i+1,j  ,k  ,1) - fx(i,j,k,1))
+                        +          dyi*(fy(i  ,j+1,k  ,1) - fy(i,j,k,1))
+                        +          dzi*(fz(i  ,j  ,k+1,1) - fz(i,j,k,1))));
+                    Ax(i,j,k,2) = b(i,j,k,2) - (Ax(i,j,k,2)
+                        +         (dxi*(fx(i+1,j  ,k  ,2) - fx(i,j,k,2))
+                        +          dyi*(fy(i  ,j+1,k  ,2) - fy(i,j,k,2))
+                        +          dzi*(fz(i  ,j  ,k+1,2) - fz(i,j,k,2))));
+                }
+            }
+        }
+        return;
+    }
 
     for         (int k = lo.z; k <= hi.z; ++k) {
         for     (int j = lo.y; j <= hi.y; ++j) {
@@ -2175,6 +2201,7 @@ void mltensor_cross_terms (Box const& box, Array4<T> const& Ax,
     }
 }
 
+//! Add the cross terms to Ax (zero where masked). With \p b, Ax = b - Ax afterwards.
 template <typename T>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mltensor_cross_terms_os (Box const& box, Array4<T> const& Ax,
@@ -2183,13 +2210,44 @@ void mltensor_cross_terms_os (Box const& box, Array4<T> const& Ax,
                               Array4<std::type_identity_t<T> const> const& fz,
                               Array4<int const> const& osm,
                               GpuArray<T,AMREX_SPACEDIM> const& dxinv,
-                              T bscalar) noexcept
+                              T bscalar,
+                              Array4<std::type_identity_t<T> const> const& b
+                                  = Array4<std::type_identity_t<T> const>{}) noexcept
 {
     const T dxi = bscalar * dxinv[0];
     const T dyi = bscalar * dxinv[1];
     const T dzi = bscalar * dxinv[2];
     const auto lo = amrex::lbound(box);
     const auto hi = amrex::ubound(box);
+
+    if (b) {
+        for         (int k = lo.z; k <= hi.z; ++k) {
+            for     (int j = lo.y; j <= hi.y; ++j) {
+                AMREX_PRAGMA_SIMD
+                for (int i = lo.x; i <= hi.x; ++i) {
+                    if (osm(i,j,k) == 0) {
+                        Ax(i,j,k,0) = b(i,j,k,0);
+                        Ax(i,j,k,1) = b(i,j,k,1);
+                        Ax(i,j,k,2) = b(i,j,k,2);
+                    } else {
+                        Ax(i,j,k,0) = b(i,j,k,0) - (Ax(i,j,k,0)
+                            +         (dxi*(fx(i+1,j  ,k  ,0) - fx(i,j,k,0))
+                            +          dyi*(fy(i  ,j+1,k  ,0) - fy(i,j,k,0))
+                            +          dzi*(fz(i  ,j  ,k+1,0) - fz(i,j,k,0))));
+                        Ax(i,j,k,1) = b(i,j,k,1) - (Ax(i,j,k,1)
+                            +         (dxi*(fx(i+1,j  ,k  ,1) - fx(i,j,k,1))
+                            +          dyi*(fy(i  ,j+1,k  ,1) - fy(i,j,k,1))
+                            +          dzi*(fz(i  ,j  ,k+1,1) - fz(i,j,k,1))));
+                        Ax(i,j,k,2) = b(i,j,k,2) - (Ax(i,j,k,2)
+                            +         (dxi*(fx(i+1,j  ,k  ,2) - fx(i,j,k,2))
+                            +          dyi*(fy(i  ,j+1,k  ,2) - fy(i,j,k,2))
+                            +          dzi*(fz(i  ,j  ,k+1,2) - fz(i,j,k,2))));
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for         (int k = lo.z; k <= hi.z; ++k) {
         for     (int j = lo.y; j <= hi.y; ++j) {

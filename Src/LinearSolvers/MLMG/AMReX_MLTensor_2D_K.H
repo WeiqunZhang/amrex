@@ -352,18 +352,36 @@ void mltensor_cross_terms_fy (Box const& box, Array4<T> const& fy,
     }
 }
 
+//! Add the cross terms to Ax. With \p b, Ax = b - Ax afterwards.
 template <typename T>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mltensor_cross_terms (Box const& box, Array4<T> const& Ax,
                            Array4<std::type_identity_t<T> const> const& fx,
                            Array4<std::type_identity_t<T> const> const& fy,
                            GpuArray<T,AMREX_SPACEDIM> const& dxinv,
-                           T bscalar) noexcept
+                           T bscalar,
+                           Array4<std::type_identity_t<T> const> const& b
+                               = Array4<std::type_identity_t<T> const>{}) noexcept
 {
     const T dxi = bscalar * dxinv[0];
     const T dyi = bscalar * dxinv[1];
     const auto lo = amrex::lbound(box);
     const auto hi = amrex::ubound(box);
+
+    if (b) {
+        for     (int j = lo.y; j <= hi.y; ++j) {
+            AMREX_PRAGMA_SIMD
+            for (int i = lo.x; i <= hi.x; ++i) {
+                Ax(i,j,0,0) = b(i,j,0,0) - (Ax(i,j,0,0)
+                    +         (dxi*(fx(i+1,j  ,0,0) - fx(i,j,0,0))
+                    +          dyi*(fy(i  ,j+1,0,0) - fy(i,j,0,0))));
+                Ax(i,j,0,1) = b(i,j,0,1) - (Ax(i,j,0,1)
+                    +         (dxi*(fx(i+1,j  ,0,1) - fx(i,j,0,1))
+                    +          dyi*(fy(i  ,j+1,0,1) - fy(i,j,0,1))));
+            }
+        }
+        return;
+    }
 
     for     (int j = lo.y; j <= hi.y; ++j) {
         AMREX_PRAGMA_SIMD
@@ -376,6 +394,7 @@ void mltensor_cross_terms (Box const& box, Array4<T> const& Ax,
     }
 }
 
+//! Add the cross terms to Ax (zero where masked). With \p b, Ax = b - Ax afterwards.
 template <typename T>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void mltensor_cross_terms_os (Box const& box, Array4<T> const& Ax,
@@ -383,12 +402,34 @@ void mltensor_cross_terms_os (Box const& box, Array4<T> const& Ax,
                               Array4<std::type_identity_t<T> const> const& fy,
                               Array4<int const> const& osm,
                               GpuArray<T,AMREX_SPACEDIM> const& dxinv,
-                              T bscalar) noexcept
+                              T bscalar,
+                              Array4<std::type_identity_t<T> const> const& b
+                                  = Array4<std::type_identity_t<T> const>{}) noexcept
 {
     const T dxi = bscalar * dxinv[0];
     const T dyi = bscalar * dxinv[1];
     const auto lo = amrex::lbound(box);
     const auto hi = amrex::ubound(box);
+
+    if (b) {
+        for     (int j = lo.y; j <= hi.y; ++j) {
+            AMREX_PRAGMA_SIMD
+            for (int i = lo.x; i <= hi.x; ++i) {
+                if (osm(i,j,0) == 0) {
+                    Ax(i,j,0,0) = b(i,j,0,0);
+                    Ax(i,j,0,1) = b(i,j,0,1);
+                } else {
+                    Ax(i,j,0,0) = b(i,j,0,0) - (Ax(i,j,0,0)
+                        +         (dxi*(fx(i+1,j  ,0,0) - fx(i,j,0,0))
+                        +          dyi*(fy(i  ,j+1,0,0) - fy(i,j,0,0))));
+                    Ax(i,j,0,1) = b(i,j,0,1) - (Ax(i,j,0,1)
+                        +         (dxi*(fx(i+1,j  ,0,1) - fx(i,j,0,1))
+                        +          dyi*(fy(i  ,j+1,0,1) - fy(i,j,0,1))));
+                }
+            }
+        }
+        return;
+    }
 
     for     (int j = lo.y; j <= hi.y; ++j) {
         AMREX_PRAGMA_SIMD

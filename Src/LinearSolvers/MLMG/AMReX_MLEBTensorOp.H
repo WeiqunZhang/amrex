@@ -190,6 +190,11 @@ public:
      */
     void apply (int amrlev, int mglev, MultiFab& out, MultiFab& in, BCMode bc_mode,
                 StateMode s_mode, const MLMGBndry* bndry=nullptr) const final;
+
+    //! Compute `resid = b - A(in)` without a separate pass for the subtraction.
+    void applyResidual (int amrlev, int mglev, MultiFab& resid, MultiFab& in, const MultiFab& b,
+                        BCMode bc_mode, StateMode s_mode,
+                        const MLMGBndry* bndry=nullptr) const final;
     /**
      * \brief Fill the ghost cells of \p in, including the corner and edge
      * cells outside two or three domain faces that the EB stencils read.
@@ -269,6 +274,10 @@ public: // for cuda
      */
     void compCrossTerms(int amrlev, int mglev, MultiFab const& mf,
                         const MLMGBndry* bndry) const;
+
+    //! apply, followed by `out = b - out` in the cross-term pass if \p b is not null.
+    void apply_doit (int amrlev, int mglev, MultiFab& out, MultiFab& in, const MultiFab* b,
+                     BCMode bc_mode, StateMode s_mode, const MLMGBndry* bndry) const;
 };
 
 }
